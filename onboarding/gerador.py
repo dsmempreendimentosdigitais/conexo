@@ -2,7 +2,7 @@ import json
 from openai import OpenAI
 from config import config
 
-client = OpenAI(api_key=config.OPENAI_API_KEY)
+client = OpenAI(api_key=config.OPENAI_API_KEY, base_url=config.OPENAI_BASE_URL)
 
 GERADOR_SYSTEM = """Você é o gerador de RPCs do CONEXO. Recebe um MAPEAMENTO \
 SEMÂNTICO já validado por um humano e gera as 10 funções SQL (PostgreSQL/Supabase) \

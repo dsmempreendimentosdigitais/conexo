@@ -2,7 +2,7 @@ import json
 from openai import OpenAI
 from config import config
 
-client = OpenAI(api_key=config.OPENAI_API_KEY)
+client = OpenAI(api_key=config.OPENAI_API_KEY, base_url=config.OPENAI_BASE_URL)
 
 ANALISTA_SYSTEM = """Você é o engenheiro de dados do CONEXO. Recebe o schema \
 de um banco de um cliente novo e produz um MAPEAMENTO SEMÂNTICO: identifica \

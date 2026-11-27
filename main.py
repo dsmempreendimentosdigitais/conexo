@@ -613,7 +613,7 @@ EMAILS_INTERNOS_PADRAO = [
     "samuel.mc85@gmail.com"
 ]
 
-EMAIL_REMETENTE_OFICIAL = "Inteligência Comercial Designtex <comercial@designtextecidos.com.br>"
+EMAIL_REMETENTE_OFICIAL = config.EMAIL_REMETENTE
 
 class RotinasSaveIn(BaseModel):
     rotinas: list[dict]
@@ -822,7 +822,7 @@ def disparar_aviso_equipe(body: DispararAvisoIn, ctx: dict = Depends(get_context
     </div>
     """
 
-    resend_key = conns.get("resend_api_key") or config.RESEND_API_KEY
+    resend_key = config.RESEND_API_KEY or conns.get("resend_api_key")
     sucesso_resend = False
     erro_resend = None
     email_entregue_final = None
@@ -944,7 +944,7 @@ def disparar_rotina_agora(body: DispararRotinaIn, ctx: dict = Depends(get_contex
     t_res = supabase.table("tenants").select("conectores, nome").eq("id", tenant_id).single().execute()
     conns = (t_res.data or {}).get("conectores") or {}
     emails_internos = conns.get("emails_internos") or EMAILS_INTERNOS_PADRAO
-    resend_key = conns.get("resend_api_key") or config.RESEND_API_KEY
+    resend_key = config.RESEND_API_KEY or conns.get("resend_api_key")
 
     MODO_HOMOLOGACAO = True
     EMAIL_TESTE_HOMOLOGACAO = "samuel.mc85@gmail.com"

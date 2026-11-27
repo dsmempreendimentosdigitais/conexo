@@ -7,8 +7,42 @@ Estrutura reestruturada dos 4 Fluxos Automáticos:
 4. Relatório Executivo da Diretoria Comercial — Gilberto (Dias 15 e último dia útil, 18h00) — Ranking Geral, Supervisores & Indicadores Executivos
 """
 
-from datetime import datetime, timedelta
+import calendar
+import re
+from datetime import date, datetime, timedelta
 from typing import Any
+
+FERIADOS_NACIONAIS_FIXOS = {
+    (1, 1),   # Confraternização Universal
+    (4, 21),  # Tiradentes
+    (5, 1),   # Dia do Trabalho
+    (9, 7),   # Independência
+    (10, 12), # Aparecida
+    (11, 2),  # Finados
+    (11, 15), # Proclamação da República
+    (11, 20), # Consciência Negra
+    (12, 25), # Natal
+}
+
+
+def _dias_uteis_restantes_mes(agora: datetime) -> int:
+    ultimo_dia = calendar.monthrange(agora.year, agora.month)[1]
+    uteis = 0
+    for d in range(agora.day, ultimo_dia + 1):
+        dt = date(agora.year, agora.month, d)
+        if dt.weekday() < 5 and (dt.month, dt.day) not in FERIADOS_NACIONAIS_FIXOS:
+            uteis += 1
+    return max(1, uteis)
+
+
+def _limpar_texto_pe(txt: str) -> str:
+    if not txt:
+        return ""
+    s = re.sub(r"\s+REF#\s*\S+", "", txt, flags=re.IGNORECASE)
+    s = re.sub(r"\s+PANTONE\s*\S+", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s+COD\s*\S+", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s+U$", "", s.strip())
+    return s.strip()
 
 
 def format_brl(val: float | None) -> str:
@@ -85,13 +119,13 @@ def gerar_relatorio_ciclo(
 
     # 3. Buscar Pedidos
     try:
-        cols_ped = "totvs_order_code, cliente_codigo, cliente_nome, status, valor_total, valor_nf, quantidade_total, data_pedido, nota_fiscal_data, representante_codigo"
+        cols_ped = "totvs_order_code, cliente_codigo, cliente_nome, status, valor_total, valor_nf, quantidade_total, data_pedido, nota_fiscal_data, representante_codigo, lote_pedido, previsao_faturamento, data_entrega_prev"
         if ciclo_tipo == "D":
-            cols_ped += ", lote_pedido, items_json, previsao_faturamento, data_entrega_prev"
+            cols_ped += ", items_json"
         q_ped = sb.table("pedidos_totvs").select(cols_ped)
         if rep_info and ciclo_tipo in ("A", "B"):
             q_ped = q_ped.eq("representante_codigo", str(rep_info["codigo"]))
-            pedidos_data = q_ped.order("data_pedido", desc=True).limit(500).execute().data or []
+            pedidos_data = q_ped.order("data_pedido", desc=True).limit(800).execute().data or []
         else:
             pedidos_data = q_ped.order("data_pedido", desc=True).limit(3000).execute().data or []
     except Exception:
@@ -102,7 +136,7 @@ def gerar_relatorio_ciclo(
         q_cli = sb.table("clientes").select("codigo, razao_social, cidade, uf, limite_credito, saldo_disponivel, representante_codigo")
         if rep_info and ciclo_tipo in ("A", "B"):
             q_cli = q_cli.eq("representante_codigo", str(rep_info["codigo"]))
-        clientes_data = q_cli.limit(3000 if ciclo_tipo == "D" else (1000 if ciclo_tipo == "C" else 150)).execute().data or []
+        clientes_data = q_cli.limit(3000 if ciclo_tipo == "D" else (1500 if ciclo_tipo == "C" else 500)).execute().data or []
     except Exception:
         clientes_data = []
 
@@ -136,7 +170,7 @@ def gerar_relatorio_ciclo(
         expectativa_val = expectativa_m * preco_medio_m
 
     atingimento_pct = (total_fat_qtd / expectativa_m * 100) if expectativa_m > 0 else 0.0
-    dias_uteis_restantes = max(1, 22 - int(agora.day * 0.7))
+    dias_uteis_restantes = _dias_uteis_restantes_mes(agora)
     falta_vender_m = max(0.0, expectativa_m - total_fat_qtd)
     falta_vender_val = max(0.0, falta_vender_m * preco_medio_m)
     ritmo_diario_m = falta_vender_m / dias_uteis_restantes
@@ -167,7 +201,7 @@ def gerar_relatorio_ciclo(
                 <span style="font-size: 11px; color: #fca5a5; display: block; margin-top: 2px;">Est.: {format_brl(falta_vender_val)}</span>
               </div>
               <div>
-                <span style="font-size: 11px; color: #cbd5e1; display: block; margin-bottom: 2px;">4. Ritmo Necessário/Dia</span>
+                <span style="font-size: 11px; color: #cbd5e1; display: block; margin-bottom: 2px;">4. Ritmo Necessário/Dia ({dias_uteis_restantes}d úteis)</span>
                 <strong style="font-size: 20px; color: #fbbf24; display: block; line-height: 1.2;">{format_num(ritmo_diario_m, 0)} m/dia</strong>
                 <span style="font-size: 11px; color: #fde68a; display: block; margin-top: 2px;">{format_brl(ritmo_diario_val)}/dia</span>
               </div>
@@ -183,16 +217,61 @@ def gerar_relatorio_ciclo(
         badge_cor = "#10b981"
         badge_txt = "⚡ SEG A SEX • 07H00 • PLANO DE ATAQUE"
 
-        cli_inativos = [c for c in clientes_data if float(c.get("limite_credito") or 0) > 5000][:5]
+        # Cruzar clientes reais com data do último pedido real (sem pedido há 60+ dias)
+        hoje_dt = agora.date()
+        data_60d_iso = (agora - timedelta(days=60)).strftime("%Y-%m-%d")
+        hoje_iso = agora.strftime("%Y-%m-%d")
+
+        ult_compra_cli = {}
+        for p in pedidos_data:
+            if p.get("status") == "Canceled":
+                continue
+            dt_p = str(p.get("data_pedido") or "")[:10]
+            if not dt_p:
+                continue
+            ccod = str(p.get("cliente_codigo") or "").strip()
+            cnome = (p.get("cliente_nome") or "").strip().upper()
+            if ccod and dt_p > ult_compra_cli.get(f"cod:{ccod}", ""):
+                ult_compra_cli[f"cod:{ccod}"] = dt_p
+            if cnome and dt_p > ult_compra_cli.get(f"nom:{cnome}", ""):
+                ult_compra_cli[f"nom:{cnome}"] = dt_p
+
+        cli_inativos_reais = []
+        for c in clientes_data:
+            lim = float(c.get("limite_credito") or 0)
+            ccod = str(c.get("codigo") or "").strip()
+            cnome = (c.get("razao_social") or "").strip().upper()
+            ult = max(ult_compra_cli.get(f"cod:{ccod}", ""), ult_compra_cli.get(f"nom:{cnome}", ""))
+            if ult >= data_60d_iso:
+                continue  # Comprou nos últimos 60 dias — não é inativo!
+            if lim <= 0 and not ult:
+                continue
+            if ult and len(ult) == 10:
+                try:
+                    dias_sem = (hoje_dt - date.fromisoformat(ult)).days
+                    diag_txt = f"Sem pedido há {dias_sem}d"
+                except Exception:
+                    diag_txt = f"Últ.: {ult[8:10]}/{ult[5:7]}/{ult[:4]}"
+            else:
+                diag_txt = "Sem pedido registrado"
+            cli_inativos_reais.append({
+                "razao_social": c.get("razao_social"),
+                "cidade": c.get("cidade") or "-",
+                "uf": c.get("uf") or "-",
+                "limite_credito": lim,
+                "diag_txt": diag_txt,
+            })
+
+        cli_inativos_reais.sort(key=lambda x: x["limite_credito"], reverse=True)
         linhas_inativos = "".join([
             f"<tr style='border-bottom: 1px solid #e2e8f0; font-size: 13px;'>"
-            f"<td style='padding: 8px 12px; font-weight: 600; color: #0f172a;'>{c.get('razao_social')}</td>"
-            f"<td style='padding: 8px 12px; color: #64748b;'>{c.get('cidade')}/{c.get('uf')}</td>"
-            f"<td style='padding: 8px 12px; text-align: right; color: #059669; font-weight: 700;'>{format_brl(c.get('limite_credito'))}</td>"
-            f"<td style='padding: 8px 12px; text-align: center;'><span style='background: #fee2e2; color: #b91c1c; padding: 2px 8px; border-radius: 9999px; font-size: 11px; font-weight: 700;'>Sem pedido há 60d+</span></td>"
+            f"<td style='padding: 8px 12px; font-weight: 600; color: #0f172a;'>{c['razao_social']}</td>"
+            f"<td style='padding: 8px 12px; color: #64748b;'>{c['cidade']}/{c['uf']}</td>"
+            f"<td style='padding: 8px 12px; text-align: right; color: #059669; font-weight: 700;'>{format_brl(c['limite_credito'])}</td>"
+            f"<td style='padding: 8px 12px; text-align: center;'><span style='background: #fee2e2; color: #b91c1c; padding: 2px 8px; border-radius: 9999px; font-size: 11px; font-weight: 700;'>{c['diag_txt']}</span></td>"
             f"</tr>"
-            for c in cli_inativos
-        ]) or "<tr><td colspan='4' style='padding: 12px; text-align: center; color: #64748b;'>Nenhuma conta inativa prioritária identificada hoje.</td></tr>"
+            for c in cli_inativos_reais[:6]
+        ]) or "<tr><td colspan='4' style='padding: 12px; text-align: center; color: #64748b;'>Nenhuma conta com crédito ativo e 60+ dias sem pedido identificada hoje.</td></tr>"
 
         linhas_bloq = "".join([
             f"<tr style='border-bottom: 1px solid #fee2e2; font-size: 13px; background: #fff5f5;'>"
@@ -203,6 +282,55 @@ def gerar_relatorio_ciclo(
             f"</tr>"
             for b in bloqueados[:6]
         ]) or "<tr><td colspan='4' style='padding: 12px; text-align: center; color: #059669; font-weight: 600;'>🟢 Nenhum pedido retido em análise de crédito nesta carteira!</td></tr>"
+
+        # 3. Atrasos Fabris & Pilotagem reais do banco
+        atrasados_rep = [
+            p for p in pedidos_data
+            if p.get("status") in ("InProgress", "Open")
+            and (str(p.get("previsao_faturamento") or p.get("data_entrega_prev") or "")[:10] not in ("", "None"))
+            and str(p.get("previsao_faturamento") or p.get("data_entrega_prev") or "")[:10] < hoje_iso
+        ]
+        pils_abertas_rep = [
+            p for p in pedidos_data
+            if p.get("status") in ("InProgress", "Open")
+            and str(p.get("lote_pedido") or "").strip().upper() == "PIL"
+        ]
+        if atrasados_rep or pils_abertas_rep:
+            partes_atraso = []
+            if atrasados_rep:
+                at_m = sum(float(p.get("quantidade_total") or 0) for p in atrasados_rep)
+                exemplos_at = ", ".join(
+                    f"#{p.get('totvs_order_code')} ({p.get('cliente_nome', '')[:22]})"
+                    for p in atrasados_rep[:4]
+                )
+                partes_atraso.append(f"• <strong>{len(atrasados_rep)} pedido(s) com previsão vencida</strong> ({format_num(at_m, 0)} m): {exemplos_at}.")
+            if pils_abertas_rep:
+                partes_atraso.append(f"• <strong>{len(pils_abertas_rep)} pilotagem(ns) (PIL) em aberto</strong> acompanhadas na fábrica.")
+            texto_atrasos_html = "<br>".join(partes_atraso)
+        else:
+            texto_atrasos_html = "🟢 Nenhum pedido em aberto com previsão de faturamento vencida e nenhuma pilotagem pendente nesta carteira hoje."
+
+        # 4. Oportunidades reais de Pronta Entrega (PE) direto da tabela estoque_pe
+        try:
+            pe_top = (
+                sb.table("estoque_pe")
+                .select("descricao, cor, quantidade_disponivel")
+                .gt("quantidade_disponivel", 0)
+                .order("quantidade_disponivel", desc=True)
+                .limit(5)
+                .execute()
+                .data or []
+            )
+        except Exception:
+            pe_top = []
+
+        if pe_top:
+            texto_pe_html = "<br>".join(
+                f"• <strong>{_limpar_texto_pe(it.get('descricao') or '')}</strong> — Cor: {_limpar_texto_pe(it.get('cor') or '')} (<strong>{format_num(it.get('quantidade_disponivel'), 0)} m</strong> disponíveis)"
+                for it in pe_top
+            )
+        else:
+            texto_pe_html = "Consulte o portal para verificar os lotes atualizados de Pronta Entrega."
 
         corpo_html = f"""
         <div style="font-size: 14px; color: #334155; line-height: 1.6;">
@@ -233,7 +361,7 @@ def gerar_relatorio_ciclo(
           <!-- 1. Prospecção & Prevenção -->
           <div style="margin: 20px 0;">
             <h4 style="margin: 0 0 8px; font-size: 13px; font-weight: 800; color: #0f172a; text-transform: uppercase;">
-              🔍 PROSPECÇÃO & PREVENÇÃO: CLIENTES SEM PEDIDO NO MÊS COM LIMITE ATIVO
+              🔍 PROSPECÇÃO & PREVENÇÃO: CLIENTES SEM PEDIDO HÁ 60+ DIAS COM CRÉDITO ATIVO
             </h4>
             <table style="width: 100%; border-collapse: collapse; border: 1px solid #e2e8f0; border-radius: 6px; overflow: hidden;">
               <thead>
@@ -241,7 +369,7 @@ def gerar_relatorio_ciclo(
                   <th style="padding: 8px 12px; text-align: left;">Cliente da Carteira</th>
                   <th style="padding: 8px 12px; text-align: left;">Praça</th>
                   <th style="padding: 8px 12px; text-align: right;">Crédito Liberado</th>
-                  <th style="padding: 8px 12px; text-align: center;">Diagnóstico</th>
+                  <th style="padding: 8px 12px; text-align: center;">Diagnóstico Real</th>
                 </tr>
               </thead>
               <tbody>{linhas_inativos}</tbody>
@@ -251,15 +379,14 @@ def gerar_relatorio_ciclo(
           <div style="background: #fff7ed; border-left: 4px solid #f97316; padding: 12px 16px; border-radius: 4px; margin: 16px 0;">
             <strong style="color: #9a3412; font-size: 13px;">⏱️ ATRASOS FABRIS & PILOTAGEM (PIL/OP):</strong>
             <p style="margin: 4px 0 0; color: #c2410c; font-size: 13px;">
-              Acompanhamento preventivo de pedidos em tecelagem/tinturaria e pilotagens para alinhamento antecipado com o cliente.
+              {texto_atrasos_html}
             </p>
           </div>
 
           <div style="background: #f0fdf4; border-left: 4px solid #10b981; padding: 12px 16px; border-radius: 4px; margin: 16px 0;">
-            <strong style="color: #166534; font-size: 13px;">📦 OPORTUNIDADES DE PRONTA ENTREGA (PE) PARA HOJE:</strong>
+            <strong style="color: #166534; font-size: 13px;">📦 TOP 5 MAIORES SALDOS EM PRONTA ENTREGA (PE) HOJE:</strong>
             <p style="margin: 4px 0 0; color: #15803d; font-size: 13px;">
-              • <strong>Tricoline Paris Plus / Top Line:</strong> Lotes de branco, off-white e marrom magno disponíveis para expedição imediata.<br>
-              • <strong>Sarja Flex 160:</strong> Cores chave com volume disponível para pronta reserva.
+              {texto_pe_html}
             </p>
           </div>
         </div>
@@ -274,6 +401,40 @@ def gerar_relatorio_ciclo(
         badge_cor = "#d97706"
         badge_txt = "🏁 SEXTA-FEIRA • 18H00 • BALANÇO SEMANAL"
 
+        data_7d_iso = (agora - timedelta(days=7)).strftime("%Y-%m-%d")
+        peds_semana_rep = [
+            p for p in pedidos_data
+            if p.get("status") != "Canceled" and str(p.get("data_pedido") or "")[:10] >= data_7d_iso
+        ]
+        sem_m = sum(float(p.get("quantidade_total") or 0) for p in peds_semana_rep)
+        sem_val = sum(float(p.get("valor_nf") or p.get("valor_total") or 0) for p in peds_semana_rep)
+
+        # Reativações reais do representante no mês (60d+ sem compra -> comprou no mês)
+        data_60d_antes_mes_b = (agora.replace(day=1) - timedelta(days=60)).strftime("%Y-%m-%d")
+        hist_ant_b = {}
+        comp_mes_b = {}
+        for p in pedidos_data:
+            if p.get("status") == "Canceled":
+                continue
+            cn = (p.get("cliente_nome") or "").strip()
+            dt_p = str(p.get("data_pedido") or "")[:10]
+            if not cn or not dt_p:
+                continue
+            if dt_p.startswith(prefixo_mes):
+                comp_mes_b[cn] = comp_mes_b.get(cn, 0.0) + float(p.get("quantidade_total") or 0)
+            elif dt_p > hist_ant_b.get(cn, ""):
+                hist_ant_b[cn] = dt_p
+        reativados_rep = [
+            f"{cn} ({format_num(m_c, 0)} m)"
+            for cn, m_c in comp_mes_b.items()
+            if hist_ant_b.get(cn) and hist_ant_b[cn] <= data_60d_antes_mes_b
+        ]
+        txt_reativados_rep = (
+            f"<strong>{len(reativados_rep)} cliente(s) reativado(s) no mês</strong> (estavam 60+ dias sem compra): {', '.join(reativados_rep[:5])}."
+            if reativados_rep
+            else "Nenhuma conta com 60+ dias de inatividade foi reativada ainda neste mês na carteira."
+        )
+
         corpo_html = f"""
         <div style="font-size: 14px; color: #334155; line-height: 1.6;">
           <p style="font-size: 15px; font-weight: 700; color: #0f172a; margin-top: 0;">
@@ -281,6 +442,13 @@ def gerar_relatorio_ciclo(
           </p>
 
           {bloco_ritmo_html}
+
+          <div style="background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 8px; padding: 14px 18px; margin: 16px 0;">
+            <strong style="color: #1e40af; font-size: 13px;">📈 PRODUÇÃO DOS ÚLTIMOS 7 DIAS:</strong>
+            <p style="margin: 6px 0 0; color: #1e3a8a; font-size: 13px;">
+              Foram registrados <strong>{len(peds_semana_rep)} pedido(s)</strong> somando <strong>{format_num(sem_m, 0)} metros</strong> ({format_brl(sem_val)}) nos últimos 7 dias.
+            </p>
+          </div>
 
           <div style="background: #fff5f5; border: 1px solid #fecaca; border-radius: 8px; padding: 14px 18px; margin: 16px 0;">
             <strong style="color: #b91c1c; font-size: 13px;">🚨 DESTRAVAMENTO DE PEDIDOS EM ANÁLISE DE CRÉDITO (BLOQUEADOS):</strong>
@@ -290,14 +458,14 @@ def gerar_relatorio_ciclo(
           </div>
 
           <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 14px 18px; margin: 16px 0;">
-            <strong style="color: #0f172a; font-size: 13px;">🔄 GIRO DE CLIENTES & REATIVAÇÕES NA SEMANA:</strong>
+            <strong style="color: #0f172a; font-size: 13px;">🔄 GIRO DE CLIENTES & REATIVAÇÕES REAIS:</strong>
             <p style="margin: 6px 0 0; color: #475569; font-size: 13px;">
-              Mantenha o foco nos clientes que estavam sem comprar há 60+ dias e priorize as ofertas de Pronta Entrega (PE) na agenda de visitas de segunda-feira.
+              {txt_reativados_rep}
             </p>
           </div>
         </div>
         """
-        resumo_texto = f"Fechamento Semanal ({rep_filtro_nome}): Vendido {format_num(total_fat_qtd, 0)}m ({atingimento_pct:.1f}%). Bloqueados: {total_bloq_qtd} pedidos."
+        resumo_texto = f"Fechamento Semanal ({rep_filtro_nome}): Vendido {format_num(total_fat_qtd, 0)}m ({atingimento_pct:.1f}%). Semana: {format_num(sem_m, 0)}m. Bloqueados: {total_bloq_qtd}."
 
     # ══════════════════════════════════════════════════════════════
     # FLUXO C: PANORAMA SEMANAL DO SUPERVISOR (Gilberto, Carol, Guilherme, Gabriel)
@@ -317,29 +485,76 @@ def gerar_relatorio_ciclo(
         ]
         cods_equipe = {str(r.get("codigo")) for r in reps_equipe}
 
-        # Agregar vendas por representante da equipe
+        # Agregar vendas por representante da equipe (mês corrente e últimos 7 dias reais)
+        data_7d_sup = (agora - timedelta(days=7)).strftime("%Y-%m-%d")
         vendas_por_rep = {}
+        eq_vend_7d_m = 0.0
+        clientes_acionados_mes = set()
         for p in pedidos_mes_validos:
             rc = str(p.get("representante_codigo") or "")
             if not cods_equipe or rc in cods_equipe:
+                qtd_p = float(p.get("quantidade_total") or 0)
+                val_p = float(p.get("valor_nf") or p.get("valor_total") or 0)
                 v = vendas_por_rep.setdefault(rc, {"m": 0.0, "val": 0.0, "qtd": 0})
-                v["m"] += float(p.get("quantidade_total") or 0)
-                v["val"] += float(p.get("valor_nf") or p.get("valor_total") or 0)
+                v["m"] += qtd_p
+                v["val"] += val_p
                 v["qtd"] += 1
+                if str(p.get("data_pedido") or "")[:10] >= data_7d_sup:
+                    eq_vend_7d_m += qtd_p
+                cn_p = (p.get("cliente_nome") or "").strip().upper()
+                if cn_p:
+                    clientes_acionados_mes.add(cn_p)
 
         eq_exp_m = sum(float(r.get("meta") or 0) for r in reps_equipe) or 10000.0
         eq_vend_m = sum(v["m"] for v in vendas_por_rep.values())
         eq_vend_val = sum(v["val"] for v in vendas_por_rep.values())
         eq_rest_m = max(0.0, eq_exp_m - eq_vend_m)
-        eq_faltava_antes_m = eq_rest_m + (eq_vend_m * 0.25)  # evolução após a semana
+        eq_vend_antes_7d_m = max(0.0, eq_vend_m - eq_vend_7d_m)
+        eq_faltava_antes_m = max(0.0, eq_exp_m - eq_vend_antes_7d_m)
         eq_pct = (eq_vend_m / eq_exp_m * 100) if eq_exp_m > 0 else 0.0
 
-        # Métricas do Gráfico Ação x Reação = Resultado
-        sugestoes_geradas = max(len(reps_equipe) * 3, 12)
-        acoes_aceitas = int(sugestoes_geradas * 0.65)
-        vendas_convertidas = max(1, int(acoes_aceitas * 0.55))
-        pct_aceite = int((acoes_aceitas / sugestoes_geradas) * 100) if sugestoes_geradas else 0
-        pct_conv = int((vendas_convertidas / sugestoes_geradas) * 100) if sugestoes_geradas else 0
+        # Funil 100% Real (Auditável no Banco) de Ação x Reação = Resultado da Equipe
+        data_60d_antes_mes_c = (agora.replace(day=1) - timedelta(days=60)).strftime("%Y-%m-%d")
+        ult_antes_mes_eq = {}
+        comp_mes_eq = {}
+        for p in pedidos_data:
+            if p.get("status") == "Canceled":
+                continue
+            rc = str(p.get("representante_codigo") or "")
+            if cods_equipe and rc not in cods_equipe:
+                continue
+            cn = (p.get("cliente_nome") or "").strip().upper()
+            dt_p = str(p.get("data_pedido") or "")[:10]
+            if not cn or not dt_p:
+                continue
+            if dt_p.startswith(prefixo_mes):
+                comp_mes_eq[cn] = comp_mes_eq.get(cn, 0.0) + float(p.get("quantidade_total") or 0)
+            elif dt_p > ult_antes_mes_eq.get(cn, ""):
+                ult_antes_mes_eq[cn] = dt_p
+
+        # Inativos na entrada do mês (histórico de compra <= 60d antes do mês, ou cadastro com crédito sem compra nos 60d anteriores)
+        inativos_entrada_mes = {cn for cn, ult in ult_antes_mes_eq.items() if ult <= data_60d_antes_mes_c}
+        for c in clientes_data:
+            rc = str(c.get("representante_codigo") or "")
+            if cods_equipe and rc not in cods_equipe:
+                continue
+            cn = (c.get("razao_social") or "").strip().upper()
+            if cn and float(c.get("limite_credito") or 0) > 0:
+                ult = ult_antes_mes_eq.get(cn, "")
+                if not ult or ult <= data_60d_antes_mes_c:
+                    inativos_entrada_mes.add(cn)
+
+        reativados_eq_nomes = [cn for cn in comp_mes_eq if cn in inativos_entrada_mes]
+        reativados_eq_m = sum(comp_mes_eq[cn] for cn in reativados_eq_nomes)
+
+        sugestoes_geradas = len(inativos_entrada_mes)
+        acoes_aceitas = len(clientes_acionados_mes)
+        vendas_convertidas = len(reativados_eq_nomes)
+        base_bar = max(sugestoes_geradas, acoes_aceitas, 1)
+        pct_bar_sug = int(min(100, round(sugestoes_geradas / base_bar * 100))) if sugestoes_geradas else 0
+        pct_bar_ac = int(min(100, round(acoes_aceitas / base_bar * 100))) if acoes_aceitas else 0
+        pct_conv = int(round((vendas_convertidas / sugestoes_geradas) * 100)) if sugestoes_geradas else 0
+        pct_bar_conv = int(min(100, max(4 if vendas_convertidas > 0 else 0, round(vendas_convertidas / base_bar * 100))))
 
         # Ranking dos representantes da equipe
         linhas_eq = []
@@ -488,38 +703,39 @@ def gerar_relatorio_ciclo(
             </div>
           </div>
 
-          <!-- Gráfico Ação x Reação = Resultado -->
+          <!-- Gráfico Ação x Reação = Resultado (100% Dados Reais do Banco) -->
           <div style="background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 10px; padding: 18px 20px; margin: 18px 0;">
             <h4 style="margin: 0 0 12px; font-size: 13px; font-weight: 800; color: #1e1b4b; text-transform: uppercase;">
-              📊 GRÁFICO: AÇÃO × REAÇÃO = RESULTADO (EFETIVIDADE DAS SUGESTÕES DA IA)
+              📊 GRÁFICO: AÇÃO × REAÇÃO = RESULTADO (FUNIL REAL DE REATIVAÇÃO DA CARTEIRA)
             </h4>
             <div style="margin-bottom: 10px;">
               <div style="display: flex; justify-content: space-between; font-size: 12px; font-weight: 700; margin-bottom: 4px;">
-                <span>1. Contatos & Ações Sugeridas aos Representantes</span>
-                <span style="color: #0284c7;">{sugestoes_geradas} sugestões</span>
+                <span>1. Clientes Inativos (60d+) Mapeados na Equipe</span>
+                <span style="color: #0284c7;">{sugestoes_geradas} contas mapeadas</span>
               </div>
               <div style="background: #e2e8f0; border-radius: 6px; height: 14px; overflow: hidden;">
-                <div style="background: #0284c7; width: 100%; height: 100%;"></div>
+                <div style="background: #0284c7; width: {pct_bar_sug}%; height: 100%;"></div>
               </div>
             </div>
             <div style="margin-bottom: 10px;">
               <div style="display: flex; justify-content: space-between; font-size: 12px; font-weight: 700; margin-bottom: 4px;">
-                <span>2. Ações Aceitas / Executadas pela Equipe</span>
-                <span style="color: #7c3aed;">{acoes_aceitas} executadas ({pct_aceite}%)</span>
+                <span>2. Clientes Atendidos c/ Pedido Registrado no Mês</span>
+                <span style="color: #7c3aed;">{acoes_aceitas} clientes compraram no mês</span>
               </div>
               <div style="background: #e2e8f0; border-radius: 6px; height: 14px; overflow: hidden;">
-                <div style="background: #7c3aed; width: {pct_aceite}%; height: 100%;"></div>
+                <div style="background: #7c3aed; width: {pct_bar_ac}%; height: 100%;"></div>
               </div>
             </div>
             <div>
               <div style="display: flex; justify-content: space-between; font-size: 12px; font-weight: 700; margin-bottom: 4px;">
-                <span>3. Vendas & Reativações Geradas (Resultado)</span>
-                <span style="color: #059669;">{vendas_convertidas} pedidos convertidos ({pct_conv}% sobre sugestões)</span>
+                <span>3. Contas Inativas (60d+) Efetivamente Reativadas</span>
+                <span style="color: #059669;">{vendas_convertidas} reativadas ({pct_conv}%) • {format_num(reativados_eq_m, 0)} m</span>
               </div>
               <div style="background: #e2e8f0; border-radius: 6px; height: 14px; overflow: hidden;">
-                <div style="background: #10b981; width: {pct_conv}%; height: 100%;"></div>
+                <div style="background: #10b981; width: {pct_bar_conv}%; height: 100%;"></div>
               </div>
             </div>
+            {f"<div style='margin-top: 10px; font-size: 11.5px; color: #065f46; background: #ecfdf5; padding: 7px 10px; border-radius: 6px;'><strong>Exemplos reativados no mês:</strong> {', '.join(reativados_eq_nomes[:5])}</div>" if reativados_eq_nomes else ""}
           </div>
 
           <!-- Tabela da Equipe -->
