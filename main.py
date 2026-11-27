@@ -822,7 +822,8 @@ def disparar_aviso_equipe(body: DispararAvisoIn, ctx: dict = Depends(get_context
     </div>
     """
 
-    resend_key = config.RESEND_API_KEY or conns.get("resend_api_key")
+    resend_key = conns.get("resend_api_key") or config.RESEND_API_KEY
+    remetente_tenant = conns.get("email_remetente") or EMAIL_REMETENTE_OFICIAL
     sucesso_resend = False
     erro_resend = None
     email_entregue_final = None
@@ -835,7 +836,7 @@ def disparar_aviso_equipe(body: DispararAvisoIn, ctx: dict = Depends(get_context
             }
             if MODO_HOMOLOGACAO:
                 payload = {
-                    "from": EMAIL_REMETENTE_OFICIAL,
+                    "from": remetente_tenant,
                     "to": [EMAIL_TESTE_HOMOLOGACAO],
                     "subject": f"[MODO TESTE] [{'URGENTE' if body.prioridade == 'urgente' else 'COMUNICADO'}] {body.assunto}",
                     "html": html_content
@@ -863,7 +864,7 @@ def disparar_aviso_equipe(body: DispararAvisoIn, ctx: dict = Depends(get_context
                 for i in range(0, len(lista_dest), lote_size):
                     lote = lista_dest[i:i + lote_size]
                     payload = {
-                        "from": EMAIL_REMETENTE_OFICIAL,
+                        "from": remetente_tenant,
                         "to": ["delivered@resend.dev"],
                         "bcc": lote,
                         "subject": f"[{'URGENTE' if body.prioridade == 'urgente' else 'COMUNICADO'}] {body.assunto}",
@@ -944,7 +945,8 @@ def disparar_rotina_agora(body: DispararRotinaIn, ctx: dict = Depends(get_contex
     t_res = supabase.table("tenants").select("conectores, nome").eq("id", tenant_id).single().execute()
     conns = (t_res.data or {}).get("conectores") or {}
     emails_internos = conns.get("emails_internos") or EMAILS_INTERNOS_PADRAO
-    resend_key = config.RESEND_API_KEY or conns.get("resend_api_key")
+    resend_key = conns.get("resend_api_key") or config.RESEND_API_KEY
+    remetente_tenant = conns.get("email_remetente") or EMAIL_REMETENTE_OFICIAL
 
     MODO_HOMOLOGACAO = True
     EMAIL_TESTE_HOMOLOGACAO = "samuel.mc85@gmail.com"
@@ -1008,7 +1010,7 @@ def disparar_rotina_agora(body: DispararRotinaIn, ctx: dict = Depends(get_contex
                 }
                 if MODO_HOMOLOGACAO:
                     payload = {
-                        "from": EMAIL_REMETENTE_OFICIAL,
+                        "from": remetente_tenant,
                         "to": [EMAIL_TESTE_HOMOLOGACAO],
                         "subject": subject_email,
                         "html": html_content
@@ -1024,7 +1026,7 @@ def disparar_rotina_agora(body: DispararRotinaIn, ctx: dict = Depends(get_contex
                     for i in range(0, len(lista_dest_envio), lote_size):
                         lote = lista_dest_envio[i:i + lote_size]
                         payload = {
-                            "from": EMAIL_REMETENTE_OFICIAL,
+                            "from": remetente_tenant,
                             "to": ["delivered@resend.dev"],
                             "bcc": lote,
                             "subject": subject_email,
