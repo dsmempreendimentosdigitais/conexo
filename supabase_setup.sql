@@ -98,22 +98,66 @@ CREATE TABLE IF NOT EXISTS conexo_onboarding (
 -- 7. RPCs das 11 ferramentas do CONEXO (Mapeadas para TOTVS Moda)
 -- -------------------------------------------------------
 
--- 7.1 Vendas por período
-CREATE OR REPLACE FUNCTION conexo_vendas_periodo(
-  p_tenant UUID, inicio DATE, fim DATE,
-  p_rep TEXT DEFAULT NULL
-)
-RETURNS JSON LANGUAGE SQL STABLE SECURITY DEFINER AS $$
-  SELECT JSON_BUILD_OBJECT(
-    'carteira_valor',      COALESCE(SUM(valor_total) FILTER (WHERE data_pedido::date BETWEEN inicio AND fim AND (status IS NULL OR LOWER(status) NOT LIKE '%canc%')), 0),
-    'carteira_metragem',   COALESCE(SUM(quantidade_total) FILTER (WHERE data_pedido::date BETWEEN inicio AND fim AND (status IS NULL OR LOWER(status) NOT LIKE '%canc%')), 0),
-    'faturado_valor',      COALESCE(SUM(valor_total) FILTER (WHERE data_faturamento::date BETWEEN inicio AND fim), 0),
-    'faturado_metragem',   COALESCE(SUM(quantidade_total) FILTER (WHERE data_faturamento::date BETWEEN inicio AND fim), 0),
-    'total_pedidos',       COUNT(id) FILTER (WHERE data_pedido::date BETWEEN inicio AND fim AND (status IS NULL OR LOWER(status) NOT LIKE '%canc%'))
-  )
-  FROM pedidos_totvs
-  WHERE (p_rep IS NULL OR representante_codigo = p_rep);
-$$;
+-- 7.1 Vendas por período (Regra Oficial PEDR037 TOTVS)
+CREATE OR REPLACE FUNCTION public.conexo_vendas_periodo(p_tenant uuid, inicio date, fim date, p_rep text DEFAULT NULL::text)
+ RETURNS json
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+AS $function$
+DECLARE
+  v_carteira_valor NUMERIC := 0;
+  v_carteira_metragem NUMERIC := 0;
+  v_faturado_valor NUMERIC := 0;
+  v_faturado_metragem NUMERIC := 0;
+  v_total_pedidos INT := 0;
+BEGIN
+  -- 1. Pedidos comerciais inseridos no período (exclui cancelados e bonificação 2004)
+  SELECT 
+    COALESCE(SUM(valor_total), 0),
+    COALESCE(SUM(quantidade_total), 0),
+    COUNT(id)
+  INTO v_carteira_valor, v_carteira_metragem, v_total_pedidos
+  FROM pedidos_totvs p
+  WHERE p.data_pedido::date BETWEEN inicio AND fim
+    AND (p.status IS NULL OR LOWER(p.status) NOT LIKE '%canc%')
+    AND COALESCE((p.raw_totvs->>'operationCode')::int, 0) <> 2004
+    AND (p_rep IS NULL OR p.representante_codigo = p_rep);
+
+  -- 2. Faturamento Comercial Real (PEDR037: NFs Issued, productValue, sem op 2004, deduplicado por NF)
+  SELECT 
+    ROUND(COALESCE(SUM(inv_val), 0), 2),
+    ROUND(COALESCE(SUM(inv_qty), 0), 1)
+  INTO v_faturado_valor, v_faturado_metragem
+  FROM (
+    SELECT DISTINCT ON (
+      COALESCE(NULLIF(TRIM(inv->'electronic'->>'accessKey'), ''), NULLIF(TRIM(inv->>'code'), ''), NULLIF(TRIM(inv->>'transactionCode'), ''), gen_random_uuid()::text)
+    )
+      COALESCE((NULLIF(inv->>'productValue', ''))::numeric, (NULLIF(inv->>'totalValue', ''))::numeric, 0) AS inv_val,
+      COALESCE((NULLIF(inv->>'quantity', ''))::numeric, 0) AS inv_qty
+    FROM pedidos_totvs p,
+    LATERAL jsonb_array_elements(
+      CASE 
+        WHEN jsonb_typeof(p.raw_totvs->'invoices') = 'array' THEN p.raw_totvs->'invoices'
+        WHEN jsonb_typeof(p.invoices_json) = 'array' THEN p.invoices_json
+        ELSE '[]'::jsonb
+      END
+    ) AS inv
+    WHERE (p_rep IS NULL OR p.representante_codigo = p_rep)
+      AND COALESCE((p.raw_totvs->>'operationCode')::int, 0) <> 2004
+      AND (COALESCE(NULLIF(inv->>'issueDate', ''), NULLIF(inv->>'transactionDate', '')))::date BETWEEN inicio AND fim
+      AND LOWER(TRIM(COALESCE(inv->>'status', ''))) = 'issued'
+      AND LOWER(TRIM(COALESCE(inv->'electronic'->>'electronicInvoiceStatus', ''))) NOT IN ('canceled', 'cancelada')
+  ) sub;
+
+  RETURN JSON_BUILD_OBJECT(
+    'carteira_valor',      v_carteira_valor,
+    'carteira_metragem',   v_carteira_metragem,
+    'faturado_valor',      v_faturado_valor,
+    'faturado_metragem',   v_faturado_metragem,
+    'total_pedidos',       v_total_pedidos
+  );
+END;
+$function$;
 
 -- 7.2 Comparativo mês vs mês anterior
 CREATE OR REPLACE FUNCTION conexo_comparativo_mes(p_tenant UUID, mes_ref TEXT)
@@ -170,68 +214,107 @@ RETURNS JSON LANGUAGE SQL STABLE SECURITY DEFINER AS $$
   ) FROM atual, anterior;
 $$;
 
--- 7.4 Ranking de vendedores
-CREATE OR REPLACE FUNCTION conexo_ranking_vendedores(
-  p_tenant UUID, inicio DATE, fim DATE,
-  p_rep TEXT DEFAULT NULL, limite INT DEFAULT 10
-)
-RETURNS JSON LANGUAGE SQL STABLE SECURITY DEFINER AS $$
-  SELECT JSON_AGG(r ORDER BY r.faturamento DESC)
+-- 7.4 Ranking de vendedores (Regra PEDR037: Faturamento Real por Representante)
+CREATE OR REPLACE FUNCTION public.conexo_ranking_vendedores(p_tenant uuid, inicio date, fim date, p_rep text DEFAULT NULL::text, limite integer DEFAULT 10)
+ RETURNS json
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+AS $function$
+  WITH nfs_validas AS (
+    SELECT DISTINCT ON (
+      COALESCE(NULLIF(TRIM(inv->'electronic'->>'accessKey'), ''), NULLIF(TRIM(inv->>'code'), ''), NULLIF(TRIM(inv->>'transactionCode'), ''), gen_random_uuid()::text)
+    )
+      p.representante_codigo,
+      COALESCE((NULLIF(inv->>'productValue', ''))::numeric, (NULLIF(inv->>'totalValue', ''))::numeric, 0) AS inv_val,
+      COALESCE((NULLIF(inv->>'quantity', ''))::numeric, 0) AS inv_qty
+    FROM pedidos_totvs p,
+    LATERAL jsonb_array_elements(
+      CASE 
+        WHEN jsonb_typeof(p.raw_totvs->'invoices') = 'array' THEN p.raw_totvs->'invoices'
+        WHEN jsonb_typeof(p.invoices_json) = 'array' THEN p.invoices_json
+        ELSE '[]'::jsonb
+      END
+    ) AS inv
+    WHERE (p_rep IS NULL OR p.representante_codigo = p_rep)
+      AND COALESCE((p.raw_totvs->>'operationCode')::int, 0) <> 2004
+      AND (COALESCE(NULLIF(inv->>'issueDate', ''), NULLIF(inv->>'transactionDate', '')))::date BETWEEN inicio AND fim
+      AND LOWER(TRIM(COALESCE(inv->>'status', ''))) = 'issued'
+      AND LOWER(TRIM(COALESCE(inv->'electronic'->>'electronicInvoiceStatus', ''))) NOT IN ('canceled', 'cancelada')
+  )
+  SELECT COALESCE(JSON_AGG(r ORDER BY r.faturamento DESC), '[]'::json)
   FROM (
     SELECT
-      p.representante_codigo,
-      MAX(p.representante_nome) AS vendedor,
-      SUM(p.valor_total)        AS faturamento,
-      SUM(p.quantidade_total)   AS metragem_vendida,
-      COUNT(*)                AS total_pedidos
-    FROM pedidos_totvs p
-    INNER JOIN representantes rep ON rep.codigo = p.representante_codigo
-    WHERE p.data_pedido::date BETWEEN inicio AND fim
-      AND (p.status IS NULL OR LOWER(p.status) NOT LIKE '%canc%')
-      AND rep.supervisor IS NOT NULL AND TRIM(rep.supervisor) <> ''
+      rep.codigo AS representante_codigo,
+      COALESCE(NULLIF(TRIM(rep.contato), ''), rep.nome) AS vendedor,
+      ROUND(SUM(n.inv_val), 2) AS faturamento,
+      ROUND(SUM(n.inv_qty), 1) AS metragem_vendida,
+      COUNT(*) AS total_pedidos
+    FROM nfs_validas n
+    INNER JOIN representantes rep ON rep.codigo = n.representante_codigo
+    WHERE rep.supervisor IS NOT NULL AND TRIM(rep.supervisor) <> ''
       AND rep.ativo IS TRUE
-      AND (p_rep IS NULL OR p.representante_codigo = p_rep)
-    GROUP BY p.representante_codigo
+    GROUP BY rep.codigo, rep.contato, rep.nome
     ORDER BY faturamento DESC
     LIMIT limite
   ) r;
-$$;
+$function$;
 
--- 7.5 Vendedores abaixo da meta (Expectativa)
-CREATE OR REPLACE FUNCTION conexo_vendedores_abaixo_meta(p_tenant UUID, inicio DATE, fim DATE)
-RETURNS JSON LANGUAGE SQL STABLE SECURITY DEFINER AS $$
-  SELECT JSON_AGG(r ORDER BY r.percentual_atingido ASC)
+-- 7.5 Vendedores abaixo da expectativa (Regra PEDR037)
+CREATE OR REPLACE FUNCTION public.conexo_vendedores_abaixo_meta(p_tenant uuid, inicio date, fim date)
+ RETURNS json
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+AS $function$
+  WITH nfs_validas AS (
+    SELECT DISTINCT ON (
+      COALESCE(NULLIF(TRIM(inv->'electronic'->>'accessKey'), ''), NULLIF(TRIM(inv->>'code'), ''), NULLIF(TRIM(inv->>'transactionCode'), ''), gen_random_uuid()::text)
+    )
+      p.representante_codigo,
+      COALESCE((NULLIF(inv->>'productValue', ''))::numeric, (NULLIF(inv->>'totalValue', ''))::numeric, 0) AS inv_val,
+      COALESCE((NULLIF(inv->>'quantity', ''))::numeric, 0) AS inv_qty
+    FROM pedidos_totvs p,
+    LATERAL jsonb_array_elements(
+      CASE 
+        WHEN jsonb_typeof(p.raw_totvs->'invoices') = 'array' THEN p.raw_totvs->'invoices'
+        WHEN jsonb_typeof(p.invoices_json) = 'array' THEN p.invoices_json
+        ELSE '[]'::jsonb
+      END
+    ) AS inv
+    WHERE COALESCE((p.raw_totvs->>'operationCode')::int, 0) <> 2004
+      AND (COALESCE(NULLIF(inv->>'issueDate', ''), NULLIF(inv->>'transactionDate', '')))::date BETWEEN inicio AND fim
+      AND LOWER(TRIM(COALESCE(inv->>'status', ''))) = 'issued'
+      AND LOWER(TRIM(COALESCE(inv->'electronic'->>'electronicInvoiceStatus', ''))) NOT IN ('canceled', 'cancelada')
+  )
+  SELECT COALESCE(JSON_AGG(r ORDER BY r.percentual_atingido ASC), '[]'::json)
   FROM (
     SELECT
-      p.representante_codigo                                          AS vendedor,
-      MAX(p.representante_nome)                                       AS vendedor_nome,
-      SUM(p.quantidade_total)                                         AS metragem_vendida,
-      SUM(p.valor_total)                                             AS faturado,
-      MAX(rep.meta)                                                  AS meta_metros,
-      ROUND(SUM(p.quantidade_total) / NULLIF(MAX(rep.meta),0) * 100, 1) AS percentual_atingido
-    FROM pedidos_totvs p
-    INNER JOIN representantes rep ON rep.codigo = p.representante_codigo
-    WHERE p.data_pedido::date BETWEEN inicio AND fim
-      AND (p.status IS NULL OR LOWER(p.status) NOT LIKE '%canc%')
-      AND rep.supervisor IS NOT NULL AND TRIM(rep.supervisor) <> ''
+      rep.codigo AS vendedor,
+      COALESCE(NULLIF(TRIM(rep.contato), ''), rep.nome) AS vendedor_nome,
+      ROUND(COALESCE(SUM(n.inv_qty), 0), 1) AS metragem_vendida,
+      ROUND(COALESCE(SUM(n.inv_val), 0), 2) AS faturado,
+      COALESCE(rep.meta, 10000) AS expectativa_metros,
+      ROUND(COALESCE(SUM(n.inv_qty), 0) / NULLIF(COALESCE(rep.meta, 10000), 0) * 100, 1) AS percentual_atingido
+    FROM representantes rep
+    LEFT JOIN nfs_validas n ON n.representante_codigo = rep.codigo
+    WHERE rep.supervisor IS NOT NULL AND TRIM(rep.supervisor) <> ''
       AND rep.ativo IS TRUE
-    GROUP BY p.representante_codigo
-    HAVING SUM(p.quantidade_total) < MAX(rep.meta)
+    GROUP BY rep.codigo, rep.contato, rep.nome, rep.meta
+    HAVING COALESCE(SUM(n.inv_qty), 0) < COALESCE(rep.meta, 10000)
   ) r;
-$$;
+$function$;
 
--- 7.6 Top produtos (Metragem e Valor)
-CREATE OR REPLACE FUNCTION conexo_top_produtos(
-  p_tenant UUID, inicio DATE, fim DATE,
-  p_rep TEXT DEFAULT NULL, limite INT DEFAULT 10
-)
-RETURNS JSON LANGUAGE SQL STABLE SECURITY DEFINER AS $$
-  SELECT JSON_AGG(r ORDER BY r.metragem DESC)
+-- 7.6 Top produtos (Metragem e Valor - Exclui bonificações 2004)
+CREATE OR REPLACE FUNCTION public.conexo_top_produtos(p_tenant uuid, inicio date, fim date, p_rep text DEFAULT NULL::text, limite integer DEFAULT 10)
+ RETURNS json
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+AS $function$
+  SELECT COALESCE(JSON_AGG(r ORDER BY r.metragem DESC), '[]'::json)
   FROM (
     SELECT
       item."referenceName" AS produto,
-      SUM(item.quantity)   AS metragem,
-      SUM(item.quantity * item.price) AS faturamento
+      ROUND(SUM(item.quantity), 1) AS metragem,
+      ROUND(SUM(item.quantity * item.price), 2) AS faturamento
     FROM pedidos_totvs p,
     LATERAL jsonb_to_recordset(p.items_json) AS item(
       "referenceName" text, 
@@ -240,35 +323,55 @@ RETURNS JSON LANGUAGE SQL STABLE SECURITY DEFINER AS $$
     )
     WHERE p.data_pedido::date BETWEEN inicio AND fim
       AND (p.status IS NULL OR LOWER(p.status) NOT LIKE '%canc%')
+      AND COALESCE((p.raw_totvs->>'operationCode')::int, 0) <> 2004
       AND (p_rep IS NULL OR p.representante_codigo = p_rep)
     GROUP BY item."referenceName"
     ORDER BY metragem DESC
     LIMIT limite
   ) r;
-$$;
+$function$;
 
--- 7.7 Top clientes (Metragem e Valor)
-CREATE OR REPLACE FUNCTION conexo_top_clientes(
-  p_tenant UUID, inicio DATE, fim DATE,
-  p_rep TEXT DEFAULT NULL, limite INT DEFAULT 10
-)
-RETURNS JSON LANGUAGE SQL STABLE SECURITY DEFINER AS $$
-  SELECT JSON_AGG(r ORDER BY r.faturamento DESC)
+-- 7.7 Top clientes (Regra PEDR037)
+CREATE OR REPLACE FUNCTION public.conexo_top_clientes(p_tenant uuid, inicio date, fim date, p_rep text DEFAULT NULL::text, limite integer DEFAULT 10)
+ RETURNS json
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+AS $function$
+  WITH nfs_validas AS (
+    SELECT DISTINCT ON (
+      COALESCE(NULLIF(TRIM(inv->'electronic'->>'accessKey'), ''), NULLIF(TRIM(inv->>'code'), ''), NULLIF(TRIM(inv->>'transactionCode'), ''), gen_random_uuid()::text)
+    )
+      p.cliente_nome,
+      p.totvs_order_code,
+      COALESCE((NULLIF(inv->>'productValue', ''))::numeric, (NULLIF(inv->>'totalValue', ''))::numeric, 0) AS inv_val,
+      COALESCE((NULLIF(inv->>'quantity', ''))::numeric, 0) AS inv_qty
+    FROM pedidos_totvs p,
+    LATERAL jsonb_array_elements(
+      CASE 
+        WHEN jsonb_typeof(p.raw_totvs->'invoices') = 'array' THEN p.raw_totvs->'invoices'
+        WHEN jsonb_typeof(p.invoices_json) = 'array' THEN p.invoices_json
+        ELSE '[]'::jsonb
+      END
+    ) AS inv
+    WHERE (p_rep IS NULL OR p.representante_codigo = p_rep)
+      AND COALESCE((p.raw_totvs->>'operationCode')::int, 0) <> 2004
+      AND (COALESCE(NULLIF(inv->>'issueDate', ''), NULLIF(inv->>'transactionDate', '')))::date BETWEEN inicio AND fim
+      AND LOWER(TRIM(COALESCE(inv->>'status', ''))) = 'issued'
+      AND LOWER(TRIM(COALESCE(inv->'electronic'->>'electronicInvoiceStatus', ''))) NOT IN ('canceled', 'cancelada')
+  )
+  SELECT COALESCE(JSON_AGG(r ORDER BY r.faturamento DESC), '[]'::json)
   FROM (
     SELECT
-      cliente_nome     AS cliente,
-      COUNT(*)         AS total_pedidos,
-      SUM(valor_total) AS faturamento,
-      SUM(quantidade_total) AS metragem_vendida
-    FROM pedidos_totvs
-    WHERE data_pedido::date BETWEEN inicio AND fim
-      AND (status IS NULL OR LOWER(status) NOT LIKE '%canc%')
-      AND (p_rep IS NULL OR representante_codigo = p_rep)
+      cliente_nome AS cliente,
+      COUNT(*) AS total_pedidos,
+      ROUND(SUM(inv_val), 2) AS faturamento,
+      ROUND(SUM(inv_qty), 1) AS metragem_vendida
+    FROM nfs_validas
     GROUP BY cliente_nome
     ORDER BY faturamento DESC
     LIMIT limite
   ) r;
-$$;
+$function$;
 
 -- 7.8 Clientes inativos
 CREATE OR REPLACE FUNCTION conexo_clientes_inativos(
@@ -290,40 +393,60 @@ RETURNS JSON LANGUAGE SQL STABLE SECURITY DEFINER AS $$
   ) r;
 $$;
 
--- 7.9 Vendas por região (UF)
-CREATE OR REPLACE FUNCTION conexo_vendas_regiao(
-  p_tenant UUID, inicio DATE, fim DATE,
-  p_rep TEXT DEFAULT NULL
-)
-RETURNS JSON LANGUAGE SQL STABLE SECURITY DEFINER AS $$
-  SELECT JSON_AGG(r ORDER BY r.faturamento DESC)
+-- 7.9 Vendas por região (UF - Regra PEDR037)
+CREATE OR REPLACE FUNCTION public.conexo_vendas_regiao(p_tenant uuid, inicio date, fim date, p_rep text DEFAULT NULL::text)
+ RETURNS json
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+AS $function$
+  WITH nfs_validas AS (
+    SELECT DISTINCT ON (
+      COALESCE(NULLIF(TRIM(inv->'electronic'->>'accessKey'), ''), NULLIF(TRIM(inv->>'code'), ''), NULLIF(TRIM(inv->>'transactionCode'), ''), gen_random_uuid()::text)
+    )
+      p.cliente_codigo,
+      p.totvs_order_code,
+      COALESCE((NULLIF(inv->>'productValue', ''))::numeric, (NULLIF(inv->>'totalValue', ''))::numeric, 0) AS inv_val,
+      COALESCE((NULLIF(inv->>'quantity', ''))::numeric, 0) AS inv_qty
+    FROM pedidos_totvs p,
+    LATERAL jsonb_array_elements(
+      CASE 
+        WHEN jsonb_typeof(p.raw_totvs->'invoices') = 'array' THEN p.raw_totvs->'invoices'
+        WHEN jsonb_typeof(p.invoices_json) = 'array' THEN p.invoices_json
+        ELSE '[]'::jsonb
+      END
+    ) AS inv
+    WHERE (p_rep IS NULL OR p.representante_codigo = p_rep)
+      AND COALESCE((p.raw_totvs->>'operationCode')::int, 0) <> 2004
+      AND (COALESCE(NULLIF(inv->>'issueDate', ''), NULLIF(inv->>'transactionDate', '')))::date BETWEEN inicio AND fim
+      AND LOWER(TRIM(COALESCE(inv->>'status', ''))) = 'issued'
+      AND LOWER(TRIM(COALESCE(inv->'electronic'->>'electronicInvoiceStatus', ''))) NOT IN ('canceled', 'cancelada')
+  )
+  SELECT COALESCE(JSON_AGG(r ORDER BY r.faturamento DESC), '[]'::json)
   FROM (
     SELECT
-      c.uf             AS uf,
-      COUNT(*)         AS total_pedidos,
-      SUM(p.valor_total) AS faturamento,
-      SUM(p.quantidade_total) AS metragem_vendida
-    FROM pedidos_totvs p
-    LEFT JOIN clientes c ON c.codigo = p.cliente_codigo
-    WHERE p.data_pedido::date BETWEEN inicio AND fim
-      AND (p.status IS NULL OR LOWER(p.status) NOT LIKE '%canc%')
-      AND (p_rep IS NULL OR p.representante_codigo = p_rep)
-    GROUP BY c.uf
+      COALESCE(NULLIF(TRIM(c.uf), ''), 'OUTROS') AS uf,
+      COUNT(*) AS total_pedidos,
+      ROUND(SUM(n.inv_val), 2) AS faturamento,
+      ROUND(SUM(n.inv_qty), 1) AS metragem_vendida
+    FROM nfs_validas n
+    LEFT JOIN clientes c ON c.codigo = n.cliente_codigo
+    GROUP BY COALESCE(NULLIF(TRIM(c.uf), ''), 'OUTROS')
+    ORDER BY faturamento DESC
   ) r;
-$$;
+$function$;
 
--- 7.10 Cores mais vendidas (Extraída dos Itens do Pedido)
-CREATE OR REPLACE FUNCTION conexo_top_cores(
-  p_tenant UUID, inicio DATE, fim DATE,
-  p_rep TEXT DEFAULT NULL, limite INT DEFAULT 10
-)
-RETURNS JSON LANGUAGE SQL STABLE SECURITY DEFINER AS $$
-  SELECT JSON_AGG(r ORDER BY r.metragem DESC)
+-- 7.10 Cores mais vendidas (Exclui bonificações 2004)
+CREATE OR REPLACE FUNCTION public.conexo_top_cores(p_tenant uuid, inicio date, fim date, p_rep text DEFAULT NULL::text, limite integer DEFAULT 10)
+ RETURNS json
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+AS $function$
+  SELECT COALESCE(JSON_AGG(r ORDER BY r.metragem DESC), '[]'::json)
   FROM (
     SELECT
-      item."colorName"    AS cor,
-      SUM(item.quantity)  AS metragem,
-      SUM(item.quantity * item.price) AS faturamento
+      item."colorName" AS cor,
+      ROUND(SUM(item.quantity), 1) AS metragem,
+      ROUND(SUM(item.quantity * item.price), 2) AS faturamento
     FROM pedidos_totvs p,
     LATERAL jsonb_to_recordset(p.items_json) AS item(
       "colorName" text, 
@@ -332,12 +455,13 @@ RETURNS JSON LANGUAGE SQL STABLE SECURITY DEFINER AS $$
     )
     WHERE p.data_pedido::date BETWEEN inicio AND fim
       AND (p.status IS NULL OR LOWER(p.status) NOT LIKE '%canc%')
+      AND COALESCE((p.raw_totvs->>'operationCode')::int, 0) <> 2004
       AND (p_rep IS NULL OR p.representante_codigo = p_rep)
     GROUP BY item."colorName"
     ORDER BY metragem DESC
     LIMIT limite
   ) r;
-$$;
+$function$;
 
 -- 7.11 Relatório consolidado
 CREATE OR REPLACE FUNCTION conexo_relatorio_periodo(p_tenant UUID, inicio DATE, fim DATE)

@@ -727,21 +727,40 @@ def executar(intent: str, params: dict, ctx: dict | None = None):
         str_fim_ano_ant_mtd = data_ano_ant_mtd.strftime("%Y-%m-%d")
 
         sql_mtd = f"""
+        WITH nfs_validas AS (
+            SELECT DISTINCT ON (
+                COALESCE(NULLIF(TRIM(inv->'electronic'->>'accessKey'), ''), NULLIF(TRIM(inv->>'code'), ''), NULLIF(TRIM(inv->>'transactionCode'), ''), gen_random_uuid()::text)
+            )
+                (COALESCE(NULLIF(inv->>'issueDate', ''), NULLIF(inv->>'transactionDate', '')))::date AS dt_nf,
+                COALESCE((NULLIF(inv->>'productValue', ''))::numeric, (NULLIF(inv->>'totalValue', ''))::numeric, 0) AS val_comercial,
+                COALESCE((NULLIF(inv->>'quantity', ''))::numeric, 0) AS qtd_nf
+            FROM pedidos_totvs p,
+            LATERAL jsonb_array_elements(
+                CASE 
+                    WHEN jsonb_typeof(p.raw_totvs->'invoices') = 'array' THEN p.raw_totvs->'invoices'
+                    WHEN jsonb_typeof(p.invoices_json) = 'array' THEN p.invoices_json
+                    ELSE '[]'::jsonb
+                END
+            ) AS inv
+            WHERE COALESCE((p.raw_totvs->>'operationCode')::int, 0) <> 2004
+              AND LOWER(TRIM(COALESCE(inv->>'status', ''))) = 'issued'
+              AND LOWER(TRIM(COALESCE(inv->'electronic'->>'electronicInvoiceStatus', ''))) NOT IN ('canceled', 'cancelada')
+              AND COALESCE(NULLIF(inv->>'issueDate', ''), NULLIF(inv->>'transactionDate', '')) IS NOT NULL
+        )
         SELECT 
-            COALESCE(SUM(CASE WHEN nota_fiscal_data::date >= '{str_inicio_mes}' AND nota_fiscal_data::date <= '{str_hoje}' THEN valor_nf ELSE 0 END), 0) AS faturamento_atual_mtd,
-            COALESCE(SUM(CASE WHEN nota_fiscal_data::date >= '{str_inicio_mes}' AND nota_fiscal_data::date <= '{str_hoje}' THEN quantidade_total ELSE 0 END), 0) AS metragem_atual_mtd,
-            COUNT(CASE WHEN nota_fiscal_data::date >= '{str_inicio_mes}' AND nota_fiscal_data::date <= '{str_hoje}' THEN 1 END) AS pedidos_atual_mtd,
+            ROUND(COALESCE(SUM(CASE WHEN dt_nf >= '{str_inicio_mes}' AND dt_nf <= '{str_hoje}' THEN val_comercial ELSE 0 END), 0), 2) AS faturamento_atual_mtd,
+            ROUND(COALESCE(SUM(CASE WHEN dt_nf >= '{str_inicio_mes}' AND dt_nf <= '{str_hoje}' THEN qtd_nf ELSE 0 END), 0), 1) AS metragem_atual_mtd,
+            COUNT(CASE WHEN dt_nf >= '{str_inicio_mes}' AND dt_nf <= '{str_hoje}' THEN 1 END) AS pedidos_atual_mtd,
 
-            COALESCE(SUM(CASE WHEN nota_fiscal_data::date >= '{str_inicio_mes_ant}' AND nota_fiscal_data::date <= '{str_fim_mes_ant_mtd}' THEN valor_nf ELSE 0 END), 0) AS faturamento_ant_mtd,
-            COALESCE(SUM(CASE WHEN nota_fiscal_data::date >= '{str_inicio_mes_ant}' AND nota_fiscal_data::date <= '{str_fim_mes_ant_mtd}' THEN quantidade_total ELSE 0 END), 0) AS metragem_ant_mtd,
+            ROUND(COALESCE(SUM(CASE WHEN dt_nf >= '{str_inicio_mes_ant}' AND dt_nf <= '{str_fim_mes_ant_mtd}' THEN val_comercial ELSE 0 END), 0), 2) AS faturamento_ant_mtd,
+            ROUND(COALESCE(SUM(CASE WHEN dt_nf >= '{str_inicio_mes_ant}' AND dt_nf <= '{str_fim_mes_ant_mtd}' THEN qtd_nf ELSE 0 END), 0), 1) AS metragem_ant_mtd,
 
-            COALESCE(SUM(CASE WHEN nota_fiscal_data::date >= '{str_inicio_mes_ant}' AND nota_fiscal_data::date <= '{str_fim_mes_ant_full}' THEN valor_nf ELSE 0 END), 0) AS faturamento_ant_full,
-            COALESCE(SUM(CASE WHEN nota_fiscal_data::date >= '{str_inicio_mes_ant}' AND nota_fiscal_data::date <= '{str_fim_mes_ant_full}' THEN quantidade_total ELSE 0 END), 0) AS metragem_ant_full,
+            ROUND(COALESCE(SUM(CASE WHEN dt_nf >= '{str_inicio_mes_ant}' AND dt_nf <= '{str_fim_mes_ant_full}' THEN val_comercial ELSE 0 END), 0), 2) AS faturamento_ant_full,
+            ROUND(COALESCE(SUM(CASE WHEN dt_nf >= '{str_inicio_mes_ant}' AND dt_nf <= '{str_fim_mes_ant_full}' THEN qtd_nf ELSE 0 END), 0), 1) AS metragem_ant_full,
 
-            COALESCE(SUM(CASE WHEN nota_fiscal_data::date >= '{str_inicio_ano_ant_mtd}' AND nota_fiscal_data::date <= '{str_fim_ano_ant_mtd}' THEN valor_nf ELSE 0 END), 0) AS faturamento_ano_ant_mtd,
-            COALESCE(SUM(CASE WHEN nota_fiscal_data::date >= '{str_inicio_ano_ant_mtd}' AND nota_fiscal_data::date <= '{str_fim_ano_ant_mtd}' THEN quantidade_total ELSE 0 END), 0) AS metragem_ano_ant_mtd
-        FROM pedidos_totvs
-        WHERE status IN ('Attended', 'PartiallyAnswered')
+            ROUND(COALESCE(SUM(CASE WHEN dt_nf >= '{str_inicio_ano_ant_mtd}' AND dt_nf <= '{str_fim_ano_ant_mtd}' THEN val_comercial ELSE 0 END), 0), 2) AS faturamento_ano_ant_mtd,
+            ROUND(COALESCE(SUM(CASE WHEN dt_nf >= '{str_inicio_ano_ant_mtd}' AND dt_nf <= '{str_fim_ano_ant_mtd}' THEN qtd_nf ELSE 0 END), 0), 1) AS metragem_ano_ant_mtd
+        FROM nfs_validas
         """
         resp = supabase.rpc("conexo_executar_leitura", {"query_str": sql_mtd}).execute()
         d = resp.data[0] if resp.data else {}

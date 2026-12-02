@@ -117,17 +117,19 @@ def gerar_relatorio_ciclo(
             rep_supervisor = rep_info.get("supervisor") or "Geral"
             rep_expectativa_m = float(rep_info.get("meta") or 10000.0)
 
-    # 3. Buscar Pedidos
+    # 3. Buscar Pedidos (Regra PEDR037: extrai operationCode p/ excluir bonificações 2004 e usa valor_total comercial sem inflar NFs consolidadas)
     try:
-        cols_ped = "totvs_order_code, cliente_codigo, cliente_nome, status, valor_total, valor_nf, quantidade_total, data_pedido, nota_fiscal_data, representante_codigo, lote_pedido, previsao_faturamento, data_entrega_prev"
+        cols_ped = "totvs_order_code, cliente_codigo, cliente_nome, status, valor_total, quantidade_total, data_pedido, nota_fiscal_data, representante_codigo, lote_pedido, previsao_faturamento, data_entrega_prev, op_code:raw_totvs->>operationCode"
         if ciclo_tipo == "D":
             cols_ped += ", items_json"
         q_ped = sb.table("pedidos_totvs").select(cols_ped)
         if rep_info and ciclo_tipo in ("A", "B"):
             q_ped = q_ped.eq("representante_codigo", str(rep_info["codigo"]))
-            pedidos_data = q_ped.order("data_pedido", desc=True).limit(800).execute().data or []
+            raw_peds = q_ped.order("data_pedido", desc=True).limit(800).execute().data or []
         else:
-            pedidos_data = q_ped.order("data_pedido", desc=True).limit(3000).execute().data or []
+            raw_peds = q_ped.order("data_pedido", desc=True).limit(3000).execute().data or []
+        # Descartar operações de bonificação / amostra (operationCode === 2004) do cálculo comercial
+        pedidos_data = [p for p in raw_peds if str(p.get("op_code") or "").strip() != "2004"]
     except Exception:
         pedidos_data = []
 
@@ -149,14 +151,14 @@ def gerar_relatorio_ciclo(
     if rep_info and ciclo_tipo in ("A", "B"):
         bloqueados = [b for b in bloqueados if str(b.get("representante_codigo")) == str(rep_info["codigo"])]
 
-    total_fat_val = sum(float(p.get("valor_nf") or p.get("valor_total") or 0) for p in pedidos_mes_validos)
+    total_fat_val = sum(float(p.get("valor_total") or 0) for p in pedidos_mes_validos)
     total_fat_qtd = sum(float(p.get("quantidade_total") or 0) for p in pedidos_mes_validos)
     total_bloq_val = sum(float(b.get("valor_total") or 0) for b in bloqueados)
     total_bloq_qtd = len(bloqueados)
 
     # Preço médio praticado
     all_fat = [p for p in pedidos_data if p.get("status") in ("Attended", "PartiallyAnswered")]
-    hist_val = sum(float(p.get("valor_nf") or p.get("valor_total") or 0) for p in all_fat)
+    hist_val = sum(float(p.get("valor_total") or 0) for p in all_fat)
     hist_qtd = sum(float(p.get("quantidade_total") or 0) for p in all_fat)
     preco_medio_m = (total_fat_val / total_fat_qtd) if total_fat_qtd > 0 else ((hist_val / hist_qtd) if hist_qtd > 0 else 28.50)
 
@@ -407,7 +409,7 @@ def gerar_relatorio_ciclo(
             if p.get("status") != "Canceled" and str(p.get("data_pedido") or "")[:10] >= data_7d_iso
         ]
         sem_m = sum(float(p.get("quantidade_total") or 0) for p in peds_semana_rep)
-        sem_val = sum(float(p.get("valor_nf") or p.get("valor_total") or 0) for p in peds_semana_rep)
+        sem_val = sum(float(p.get("valor_total") or 0) for p in peds_semana_rep)
 
         # Reativações reais do representante no mês (60d+ sem compra -> comprou no mês)
         data_60d_antes_mes_b = (agora.replace(day=1) - timedelta(days=60)).strftime("%Y-%m-%d")
@@ -494,7 +496,7 @@ def gerar_relatorio_ciclo(
             rc = str(p.get("representante_codigo") or "")
             if not cods_equipe or rc in cods_equipe:
                 qtd_p = float(p.get("quantidade_total") or 0)
-                val_p = float(p.get("valor_nf") or p.get("valor_total") or 0)
+                val_p = float(p.get("valor_total") or 0)
                 v = vendas_por_rep.setdefault(rc, {"m": 0.0, "val": 0.0, "qtd": 0})
                 v["m"] += qtd_p
                 v["val"] += val_p
@@ -598,7 +600,7 @@ def gerar_relatorio_ciclo(
             if not cn:
                 continue
             dt = str(p.get("data_pedido") or "")[:10]
-            val = float(p.get("valor_nf") or p.get("valor_total") or 0)
+            val = float(p.get("valor_total") or 0)
             qtd = float(p.get("quantidade_total") or 0)
             info = hist_cli_rep.setdefault(rc, {}).setdefault(cn, {
                 "nome": cn, "hist_val": 0.0, "hist_m": 0.0,
@@ -787,7 +789,7 @@ def gerar_relatorio_ciclo(
             rc = str(p.get("representante_codigo") or "")
             v = vendas_rep.setdefault(rc, {"m": 0.0, "val": 0.0, "qtd": 0})
             v["m"] += float(p.get("quantidade_total") or 0)
-            v["val"] += float(p.get("valor_nf") or p.get("valor_total") or 0)
+            v["val"] += float(p.get("valor_total") or 0)
             v["qtd"] += 1
 
         lista_ranking = []
@@ -918,7 +920,7 @@ def gerar_relatorio_ciclo(
             if dt.startswith(prefixo_mes):
                 cm = compras_cli_mes.setdefault(cn, {"m": 0.0, "val": 0.0, "rep": p.get("representante_codigo")})
                 cm["m"] += float(p.get("quantidade_total") or 0)
-                cm["val"] += float(p.get("valor_nf") or p.get("valor_total") or 0)
+                cm["val"] += float(p.get("valor_total") or 0)
             else:
                 if dt > compras_cli_hist.get(cn, ""):
                     compras_cli_hist[cn] = dt
@@ -941,7 +943,7 @@ def gerar_relatorio_ciclo(
         prefixo_mes_ant = mes_ant_dt.strftime("%Y-%m")
         ped_mes_ant = [p for p in pedidos_data if str(p.get("data_pedido") or "").startswith(prefixo_mes_ant) and p.get("status") != "Canceled"]
         mes_ant_m = sum(float(p.get("quantidade_total") or 0) for p in ped_mes_ant)
-        mes_ant_val = sum(float(p.get("valor_nf") or p.get("valor_total") or 0) for p in ped_mes_ant)
+        mes_ant_val = sum(float(p.get("valor_total") or 0) for p in ped_mes_ant)
         var_mom_pct = ((total_fat_qtd - mes_ant_m) / mes_ant_m * 100) if mes_ant_m > 0 else 0.0
 
         cancelados_mes = [p for p in pedidos_mes if p.get("status") == "Canceled"]
@@ -1027,7 +1029,7 @@ def gerar_relatorio_ciclo(
             uf = uf_por_cli.get(str(p.get("cliente_codigo") or "")) or uf_por_cli.get((p.get("cliente_nome") or "").strip().upper()) or "OUTROS"
             u = vendas_uf.setdefault(uf, {"m": 0.0, "val": 0.0, "qtd": 0})
             u["m"] += float(p.get("quantidade_total") or 0)
-            u["val"] += float(p.get("valor_nf") or p.get("valor_total") or 0)
+            u["val"] += float(p.get("valor_total") or 0)
             u["qtd"] += 1
         linhas_uf = "".join([
             f"<tr style='border-bottom: 1px solid #e2e8f0; font-size: 12px;'>"
