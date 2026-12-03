@@ -449,7 +449,7 @@ export default function RotinasModal({ token, onClose }) {
             <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
               <h3>⏰ Configurar Mensagens Automáticas & Rotinas</h3>
               <span className="badge-homologacao-tag">
-                🛡️ Modo Teste: envios travados para samuel.mc85@gmail.com
+                🛡️ Piloto Automático Ativo (#110000001 + Sup. + Diretoria → samuel.mc85@gmail.com)
               </span>
             </div>
             <p className="modal-subtitle">

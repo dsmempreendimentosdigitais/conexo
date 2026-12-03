@@ -1,5 +1,5 @@
 import json
-from fastapi import FastAPI, HTTPException, Depends, UploadFile, File
+from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -1231,6 +1231,293 @@ async def webhook_whatsapp_deise(payload: dict):
         "remetente": remetente,
         "resposta": resposta_texto
     }
+
+
+# ─────────────────────────────────────────────────
+# Motor de Agendamento Automático das Rotinas (Piloto & Produção)
+# ─────────────────────────────────────────────────
+
+import threading as _threading
+
+_LOCK_CRON_ROTINAS = _threading.Lock()
+CRON_SECRET_PADRAO = "conexo-cron-dsm-2026"
+
+
+def _eh_dia_executivo_diretoria(dt_hoje) -> bool:
+    """
+    Verifica se hoje é dia de fechamento quinzenal (dia 15 ou dia útil imediato)
+    ou fechamento mensal (último dia útil do mês).
+    """
+    import calendar
+    from datetime import date
+    from motor_relatorios import FERIADOS_NACIONAIS_FIXOS
+
+    ano, mes, dia = dt_hoje.year, dt_hoje.month, dt_hoje.day
+    if dt_hoje.weekday() >= 5 or (mes, dia) in FERIADOS_NACIONAIS_FIXOS:
+        return False
+
+    # 1. Dia 15 útil (se 15 cair no sábado -> 14 sexta; se domingo -> 16 segunda)
+    dt_15 = date(ano, mes, 15)
+    if dt_15.weekday() == 5:
+        dia_quinzena = 14
+    elif dt_15.weekday() == 6:
+        dia_quinzena = 16
+    else:
+        dia_quinzena = 15
+
+    # 2. Último dia útil do mês
+    ult_dia_mes = calendar.monthrange(ano, mes)[1]
+    ultimo_util = ult_dia_mes
+    for d in range(ult_dia_mes, 0, -1):
+        cand = date(ano, mes, d)
+        if cand.weekday() < 5 and (mes, d) not in FERIADOS_NACIONAIS_FIXOS:
+            ultimo_util = d
+            break
+
+    return dia in (dia_quinzena, ultimo_util)
+
+
+def _deve_executar_rotina_agora(rotina: dict, agora_brt) -> bool:
+    """
+    Avalia se a rotina ativa deve disparar neste momento em Horário de Brasília,
+    respeitando janela de 3h após o horário configurado e deduplicação diária.
+    """
+    if not rotina.get("ativo"):
+        return False
+
+    hoje_iso = agora_brt.strftime("%Y-%m-%d")
+    if rotina.get("ultima_data_automatica") == hoje_iso:
+        return False
+
+    # Validar janela de horário (HH:MM até HH:MM + 180 min)
+    horario_str = str(rotina.get("horario") or "07:00").strip()
+    try:
+        partes = horario_str.split(":")
+        alvo_min = int(partes[0]) * 60 + int(partes[1])
+    except Exception:
+        alvo_min = 7 * 60
+
+    agora_min = agora_brt.hour * 60 + agora_brt.minute
+    if not (alvo_min <= agora_min <= alvo_min + 180):
+        return False
+
+    # Validar dia da semana / quinzena / último dia útil
+    rid = str(rotina.get("id") or "").lower()
+    freq = str(rotina.get("frequencia") or "").lower()
+    if "dir" in rid or freq in ("quinzenal", "mensal"):
+        return _eh_dia_executivo_diretoria(agora_brt.date())
+
+    mapa_sem = {0: "seg", 1: "ter", 2: "qua", 3: "qui", 4: "sex", 5: "sab", 6: "dom"}
+    dia_atual = mapa_sem[agora_brt.weekday()]
+    dias_cfg = [str(d).strip().lower()[:3] for d in (rotina.get("dias_semana") or [])]
+    return dia_atual in dias_cfg
+
+
+def processar_rotinas_agendadas(forcar_verificacao: bool = False) -> dict:
+    """
+    Verifica todos os tenants e dispara automaticamente as rotinas agendadas vencidas.
+    Em modo piloto (config_envio_piloto.modo_piloto_exclusivo = True), dispara:
+      - Diário Matinal e Semanal Fechamento apenas do representante #110000001 (Designtex)
+      - Panorama Semanal do Supervisor (Gilberto)
+      - Relatório Executivo da Diretoria
+    entregando TODOS exclusivamente em samuel.mc85@gmail.com.
+    """
+    import httpx
+    import time
+    from datetime import datetime, timedelta, timezone
+
+    if not _LOCK_CRON_ROTINAS.acquire(blocking=False):
+        return {"sucesso": True, "status": "em_execucao_concorrente", "disparados": 0}
+
+    TZ_BRT = timezone(timedelta(hours=-3))
+    agora_brt = datetime.now(TZ_BRT)
+    agora_utc_iso = datetime.now(timezone.utc).isoformat()
+    hoje_iso = agora_brt.strftime("%Y-%m-%d")
+    disparos_realizados = []
+
+    try:
+        tenants_res = supabase.table("tenants").select("id, nome, ativo, conectores").eq("ativo", True).execute()
+        tenants = tenants_res.data or []
+
+        for tenant in tenants:
+            tenant_id = tenant["id"]
+            conns = tenant.get("conectores") or {}
+            rotinas = conns.get("rotinas_automaticas") or []
+            if not rotinas:
+                continue
+
+            resend_key = conns.get("resend_api_key") or config.RESEND_API_KEY
+            remetente_tenant = conns.get("email_remetente") or EMAIL_REMETENTE_OFICIAL
+            if not resend_key:
+                continue
+
+            # Configuração de Piloto / Homologação Exclusiva
+            piloto_cfg = conns.get("config_envio_piloto") or {
+                "ativo": True,
+                "modo_piloto_exclusivo": True,
+                "email_exclusivo_piloto": "samuel.mc85@gmail.com",
+                "representantes_piloto": ["110000001"],
+                "supervisores_piloto": ["Gilberto"],
+                "receber_diretoria": True,
+            }
+            modo_piloto = bool(piloto_cfg.get("modo_piloto_exclusivo", True))
+            email_piloto = str(piloto_cfg.get("email_exclusivo_piloto") or "samuel.mc85@gmail.com").strip()
+            reps_piloto = [str(c) for c in (piloto_cfg.get("representantes_piloto") or ["110000001"])]
+            sups_piloto = [str(s) for s in (piloto_cfg.get("supervisores_piloto") or ["Gilberto"])]
+
+            alterou_conns = False
+
+            for r in rotinas:
+                if not _deve_executar_rotina_agora(r, agora_brt):
+                    continue
+
+                rid = str(r.get("id") or "").lower()
+                titulo = str(r.get("titulo") or "Relatório Automático CONEXO")
+
+                # Marcar imediatamente no banco antes do envio para evitar duplicidade
+                r["ultima_data_automatica"] = hoje_iso
+                r["ultima_execucao"] = agora_utc_iso
+                r["ultimo_envio_modo"] = "automatico_agendado"
+                conns["rotinas_automaticas"] = rotinas
+                supabase.table("tenants").update({"conectores": conns}).eq("id", tenant_id).execute()
+                alterou_conns = True
+
+                tarefas_envio = []  # lista de tuplas (rep_cod, sup_nome, dest_list)
+                if modo_piloto:
+                    if "dir" in rid or "diretoria" in titulo.lower():
+                        if piloto_cfg.get("receber_diretoria", True):
+                            tarefas_envio.append((None, None, [email_piloto]))
+                    elif "sup" in rid or "supervisor" in titulo.lower():
+                        for sup_n in sups_piloto:
+                            tarefas_envio.append((None, sup_n, [email_piloto]))
+                    else:
+                        for rep_c in reps_piloto:
+                            tarefas_envio.append((rep_c, None, [email_piloto]))
+                else:
+                    # Produção completa (quando liberada futuramente pelo gestor)
+                    if "dir" in rid or "diretoria" in titulo.lower():
+                        tarefas_envio.append((None, None, ["gilberto.dtx@uol.com.br"]))
+                    elif "sup" in rid or "supervisor" in titulo.lower():
+                        for sup_n in ["Gilberto", "Carol", "Guilherme", "Gabriel"]:
+                            tarefas_envio.append((None, sup_n, [email_piloto]))
+                    else:
+                        reps_ativos = supabase.table("representantes").select("codigo, email, supervisor").eq("ativo", True).execute().data or []
+                        for ra in reps_ativos:
+                            if not (ra.get("supervisor") or "").strip():
+                                continue
+                            em_r = str(ra.get("email") or "").strip().lower()
+                            if "@" in em_r and not em_r.endswith(".internal"):
+                                tarefas_envio.append((str(ra["codigo"]), None, [em_r]))
+
+                enviados_rotina = 0
+                ultimo_erro = None
+                for idx_t, (rep_c, sup_n, dests) in enumerate(tarefas_envio):
+                    try:
+                        html_content, resumo_curto, metricas = gerar_relatorio_ciclo(
+                            rotina_id=r.get("id", ""),
+                            titulo=titulo,
+                            rep_codigo=rep_c,
+                            supabase_client=supabase,
+                            supervisor_nome=sup_n,
+                        )
+                        if rep_c:
+                            tag_assunto = f" — #{rep_c} {metricas.get('rep_nome')}"
+                        elif sup_n:
+                            tag_assunto = f" — Supervisor {sup_n}"
+                        else:
+                            tag_assunto = " — Diretoria"
+                        subject_email = f"⏰ [{titulo.split('—')[0].strip()}]{tag_assunto}"
+
+                        resp_http = httpx.post(
+                            "https://api.resend.com/emails",
+                            json={
+                                "from": remetente_tenant,
+                                "to": dests,
+                                "subject": subject_email,
+                                "html": html_content,
+                            },
+                            headers={
+                                "Authorization": f"Bearer {resend_key}",
+                                "Content-Type": "application/json",
+                            },
+                            timeout=20.0,
+                        )
+                        if resp_http.status_code in (200, 201):
+                            enviados_rotina += 1
+                            disparos_realizados.append({
+                                "rotina_id": r.get("id"),
+                                "alvo": rep_c or sup_n or "Diretoria",
+                                "destinatarios": dests,
+                                "resumo": resumo_curto,
+                            })
+                        else:
+                            ultimo_erro = resp_http.text
+                    except Exception as ex_env:
+                        ultimo_erro = str(ex_env)
+
+                    if idx_t < len(tarefas_envio) - 1:
+                        time.sleep(0.55)
+
+                # Se todas as tentativas falharem por erro transitório de rede, libera nova tentativa no próximo ciclo de 5 min
+                if tarefas_envio and enviados_rotina == 0:
+                    r["ultima_data_automatica"] = None
+                    conns["rotinas_automaticas"] = rotinas
+                    supabase.table("tenants").update({"conectores": conns}).eq("id", tenant_id).execute()
+                else:
+                    try:
+                        supabase.table("conexo_logs").insert({
+                            "usuario": "cron_automatico@conexo.dev",
+                            "pergunta": f"[CRON AUTOMÁTICO] {titulo}",
+                            "intent": "disparo_rotina_automatico",
+                            "parametros": {
+                                "rotina_id": r.get("id"),
+                                "data_brt": hoje_iso,
+                                "enviados": enviados_rotina,
+                                "modo_piloto": modo_piloto,
+                                "erro": ultimo_erro,
+                            },
+                            "sucesso": enviados_rotina > 0,
+                        }).execute()
+                    except Exception:
+                        pass
+
+            if alterou_conns:
+                supabase.table("tenants").update({"conectores": conns}).eq("id", tenant_id).execute()
+
+        return {
+            "sucesso": True,
+            "agora_brt": agora_brt.strftime("%Y-%m-%d %H:%M:%S"),
+            "disparados": len(disparos_realizados),
+            "detalhes": disparos_realizados,
+        }
+    finally:
+        _LOCK_CRON_ROTINAS.release()
+
+
+@app.post("/conexo/cron/processar-rotinas")
+def endpoint_cron_rotinas(x_cron_secret: str | None = Header(default=None)):
+    import os
+    segredo_esperado = os.getenv("CONEXO_CRON_SECRET", CRON_SECRET_PADRAO)
+    if x_cron_secret != segredo_esperado:
+        raise HTTPException(403, "Segredo de cron inválido.")
+    return processar_rotinas_agendadas()
+
+
+@app.on_event("startup")
+def _iniciar_scheduler_background():
+    import time
+
+    def _loop_agendador():
+        time.sleep(10)
+        while True:
+            try:
+                processar_rotinas_agendadas()
+            except Exception as ex_sched:
+                print("[SCHEDULER CONEXO] Erro no loop:", ex_sched)
+            time.sleep(60)
+
+    t = _threading.Thread(target=_loop_agendador, daemon=True)
+    t.start()
 
 
 # ─────────────────────────────────────────────────
