@@ -540,69 +540,56 @@ def alterar_minha_senha(body: AlterarSenhaIn, ctx: dict = Depends(get_contexto))
 
 ROTINAS_PADRAO = [
     {
-        "id": "rotina-1",
-        "titulo": "Resumo Matinal de Vendas & Metas",
-        "descricao": "Dispara diariamente o faturamento acumulado, atingimento da meta mensal e destaques comerciais.",
+        "id": "ciclo-a-matinal",
+        "titulo": "1. Diário Matinal do Representante — Plano de Ataque & Oportunidades",
+        "descricao": "Disparo individualizado por representante (Seg a Sex, 07h00): Expectativa de Venda vs Fechamento até o momento, clientes sem pedido há 60+ dias com crédito ativo, pedidos bloqueados e Top 5 saldos de Pronta Entrega (PE).",
         "frequencia": "diario",
-        "horario": "08:00",
+        "horario": "07:00",
         "dias_semana": ["seg", "ter", "qua", "qui", "sex"],
         "canal": "email",
         "destinatarios_tipo": "equipe_vendas",
-        "ativo": False,
+        "ativo": True,
         "ultima_execucao": None,
-        "mensagem_template": "Olá equipe! Segue o resumo matinal com o faturamento acumulado e metas atualizadas. Bom dia e ótimas vendas!"
+        "mensagem_template": ""
     },
     {
-        "id": "rotina-2",
-        "titulo": "Alerta de Pedidos Bloqueados",
-        "descricao": "Monitora pedidos com status 'Bloqueado' no TOTVS Moda e alerta a gestão e representantes envolvidos.",
-        "frequencia": "diario",
-        "horario": "09:30",
-        "dias_semana": ["seg", "ter", "qua", "qui", "sex"],
-        "canal": "email",
-        "destinatarios_tipo": "gestao",
-        "ativo": False,
-        "ultima_execucao": None,
-        "mensagem_template": "Atenção: Identificamos pedidos com retenção por alçada de crédito aguardando liberação no sistema."
-    },
-    {
-        "id": "rotina-3",
-        "titulo": "Clientes Inativos (Sem compras há 60+ dias)",
-        "descricao": "Gera alerta para a equipe com a lista de clientes da carteira que deixaram de comprar.",
+        "id": "ciclo-b-semanal-rep",
+        "titulo": "2. Semanal de Fechamento do Representante — Balanço & Pendências",
+        "descricao": "Disparo individualizado por representante (Sexta, 18h00): Fechamento acumulado e dos últimos 7 dias, pedidos retidos em análise de crédito e clientes inativos (60d+) reativados na carteira.",
         "frequencia": "semanal",
-        "horario": "09:00",
-        "dias_semana": ["seg"],
+        "horario": "18:00",
+        "dias_semana": ["sex"],
         "canal": "email",
         "destinatarios_tipo": "equipe_vendas",
-        "ativo": False,
+        "ativo": True,
         "ultima_execucao": None,
-        "mensagem_template": "Oportunidade de Reativação: Estes clientes completaram 60 dias sem faturamento em sua carteira."
+        "mensagem_template": ""
     },
     {
-        "id": "rotina-4",
-        "titulo": "Destaques e Oportunidades de Estoque (Pronta Entrega)",
-        "descricao": "Informa os artigos com alto volume disponível para faturamento imediato.",
+        "id": "ciclo-c-supervisor",
+        "titulo": "3. Panorama Semanal do Supervisor — Equipe & Ação × Reação = Resultado",
+        "descricao": "Relatório gerencial por supervisor (Gilberto, Carol, Guilherme e Gabriel — Sexta, 18h30): Fechamento da equipe, funil Ação × Reação = Resultado, desempenho por representante e Top 5 bons clientes para reativar.",
         "frequencia": "semanal",
-        "horario": "10:00",
-        "dias_semana": ["qua", "sex"],
-        "canal": "email",
-        "destinatarios_tipo": "equipe_vendas",
-        "ativo": False,
-        "ultima_execucao": None,
-        "mensagem_template": "Confira os destaques com grande volume de pronta entrega disponíveis para venda imediata hoje."
-    },
-    {
-        "id": "rotina-5",
-        "titulo": "Alerta de Queda de Faturamento Semanal",
-        "descricao": "Avisa a diretoria caso o faturamento da semana caia mais de 15% em relação à anterior.",
-        "frequencia": "semanal",
-        "horario": "08:30",
-        "dias_semana": ["seg"],
+        "horario": "18:30",
+        "dias_semana": ["sex"],
         "canal": "email",
         "destinatarios_tipo": "gestao",
-        "ativo": False,
+        "ativo": True,
         "ultima_execucao": None,
-        "mensagem_template": "Relatório Semanal CONEXO: Análise comparativa do faturamento consolidado vs semana anterior."
+        "mensagem_template": ""
+    },
+    {
+        "id": "ciclo-d-diretoria",
+        "titulo": "4. Relatório Executivo da Diretoria Comercial — Gilberto (gilberto.dtx@uol.com.br)",
+        "descricao": "Visão executiva consolidada da empresa (Dias 15 e último dia útil, 18h00): Expectativa × Fechamento geral, mix por modalidade (Programação/PE/EXC/PIL), resultado por supervisor, ranking geral, reativações, Top 10 artigos e vendas por UF.",
+        "frequencia": "quinzenal",
+        "horario": "18:00",
+        "dias_semana": ["dia 15", "último dia útil"],
+        "canal": "email",
+        "destinatarios_tipo": "gestao",
+        "ativo": True,
+        "ultima_execucao": None,
+        "mensagem_template": ""
     }
 ]
 
@@ -640,15 +627,15 @@ def get_rotinas_automaticas(ctx: dict = Depends(get_contexto)):
     conns = (t_res.data or {}).get("conectores") or {}
     
     rotinas = conns.get("rotinas_automaticas")
-    if rotinas is None:
+    if not rotinas:
         rotinas = ROTINAS_PADRAO
         conns["rotinas_automaticas"] = rotinas
         supabase.table("tenants").update({"conectores": conns}).eq("id", tenant_id).execute()
 
     emails_internos = conns.get("emails_internos") or EMAILS_INTERNOS_PADRAO
 
-    reps_res = supabase.table("representantes").select("codigo, nome, email, ativo").eq("ativo", True).execute()
-    reps = reps_res.data or []
+    reps_res = supabase.table("representantes").select("codigo, nome, email, ativo, supervisor").eq("ativo", True).execute()
+    reps = [r for r in (reps_res.data or []) if (r.get("supervisor") or "").strip()]
     com_email = sum(1 for r in reps if r.get("email") and "@" in r["email"] and not r["email"].endswith(".internal"))
     sem_email = len(reps) - com_email
 
@@ -680,8 +667,8 @@ def get_equipe_destinatarios(ctx: dict = Depends(get_contexto)):
     conns = (t_res.data or {}).get("conectores") or {}
     emails_internos = conns.get("emails_internos") or EMAILS_INTERNOS_PADRAO
 
-    reps_res = supabase.table("representantes").select("codigo, nome, email, email_login, telefone, ativo, supervisor").order("codigo").execute()
-    reps = reps_res.data or []
+    reps_res = supabase.table("representantes").select("codigo, nome, contato, email, email_login, telefone, ativo, supervisor, meta").eq("ativo", True).order("codigo").execute()
+    reps = [r for r in (reps_res.data or []) if (r.get("supervisor") or "").strip()]
 
     return {
         "representantes": reps,

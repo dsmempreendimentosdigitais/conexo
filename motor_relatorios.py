@@ -9,8 +9,10 @@ Estrutura reestruturada dos 4 Fluxos Automáticos:
 
 import calendar
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
+
+TZ_BRT = timezone(timedelta(hours=-3))
 
 FERIADOS_NACIONAIS_FIXOS = {
     (1, 1),   # Confraternização Universal
@@ -63,6 +65,129 @@ def _nome_rep(rep: dict | None) -> str:
     return (rep.get("contato") or rep.get("nome") or f"Rep #{rep.get('codigo')}").strip()
 
 
+def _consultar_fechamento_pedr037(
+    sb: Any,
+    inicio_mes_iso: str,
+    hoje_iso: str,
+    data_7d_iso: str,
+    inicio_mes_ant_iso: str,
+    fim_mes_ant_iso: str,
+    data_90d_iso: str,
+) -> dict:
+    """
+    Consulta em SQL único o fechamento comercial oficial PEDR037 (NFs Issued, productValue,
+    sem bonificação 2004, deduplicado pela chave da NF) por representante e por UF, além do
+    horário exato da última sincronização da tabela pedidos_totvs em Horário de Brasília.
+    """
+    por_rep: dict[str, dict[str, float]] = {}
+    por_uf: dict[str, dict[str, float]] = {}
+    ultimo_sync_brt = ""
+
+    try:
+        sql_sync = """
+        SELECT
+            TO_CHAR(
+                MAX(GREATEST(COALESCE(updated_at, created_at), COALESCE(sincronizado_em, created_at)))
+                AT TIME ZONE 'America/Sao_Paulo',
+                'DD/MM/YYYY "às" HH24:MI'
+            ) AS ultimo_sync_brt
+        FROM pedidos_totvs
+        """
+        r_sync = sb.rpc("conexo_executar_leitura", {"query_str": sql_sync}).execute().data
+        if r_sync and r_sync[0].get("ultimo_sync_brt"):
+            ultimo_sync_brt = str(r_sync[0]["ultimo_sync_brt"])
+    except Exception:
+        ultimo_sync_brt = ""
+
+    try:
+        sql_rep = f"""
+        WITH nfs_validas AS (
+            SELECT DISTINCT ON (
+                COALESCE(
+                    NULLIF(TRIM(inv->'electronic'->>'accessKey'), ''),
+                    NULLIF(TRIM(inv->>'code'), ''),
+                    NULLIF(TRIM(inv->>'transactionCode'), ''),
+                    gen_random_uuid()::text
+                )
+            )
+                p.representante_codigo,
+                p.cliente_codigo,
+                (COALESCE(NULLIF(inv->>'issueDate', ''), NULLIF(inv->>'transactionDate', '')))::date AS dt_nf,
+                COALESCE((NULLIF(inv->>'productValue', ''))::numeric, (NULLIF(inv->>'totalValue', ''))::numeric, 0) AS inv_val,
+                COALESCE((NULLIF(inv->>'quantity', ''))::numeric, 0) AS inv_qty
+            FROM pedidos_totvs p,
+            LATERAL jsonb_array_elements(
+                CASE
+                    WHEN jsonb_typeof(p.raw_totvs->'invoices') = 'array' THEN p.raw_totvs->'invoices'
+                    WHEN jsonb_typeof(p.invoices_json) = 'array' THEN p.invoices_json
+                    ELSE '[]'::jsonb
+                END
+            ) AS inv
+            WHERE COALESCE((p.raw_totvs->>'operationCode')::int, 0) <> 2004
+              AND LOWER(TRIM(COALESCE(inv->>'status', ''))) = 'issued'
+              AND LOWER(TRIM(COALESCE(inv->'electronic'->>'electronicInvoiceStatus', ''))) NOT IN ('canceled', 'cancelada')
+              AND (COALESCE(NULLIF(inv->>'issueDate', ''), NULLIF(inv->>'transactionDate', '')))::date BETWEEN '{data_90d_iso}' AND '{hoje_iso}'
+        )
+        SELECT
+            COALESCE(n.representante_codigo, '') AS rep_cod,
+            COALESCE(NULLIF(TRIM(c.uf), ''), 'OUTROS') AS uf,
+            ROUND(COALESCE(SUM(CASE WHEN dt_nf BETWEEN '{inicio_mes_iso}' AND '{hoje_iso}' THEN inv_qty ELSE 0 END), 0), 1) AS mes_m,
+            ROUND(COALESCE(SUM(CASE WHEN dt_nf BETWEEN '{inicio_mes_iso}' AND '{hoje_iso}' THEN inv_val ELSE 0 END), 0), 2) AS mes_val,
+            COUNT(*) FILTER (WHERE dt_nf BETWEEN '{inicio_mes_iso}' AND '{hoje_iso}') AS mes_nfs,
+            ROUND(COALESCE(SUM(CASE WHEN dt_nf BETWEEN '{data_7d_iso}' AND '{hoje_iso}' THEN inv_qty ELSE 0 END), 0), 1) AS sem_m,
+            ROUND(COALESCE(SUM(CASE WHEN dt_nf BETWEEN '{data_7d_iso}' AND '{hoje_iso}' THEN inv_val ELSE 0 END), 0), 2) AS sem_val,
+            COUNT(*) FILTER (WHERE dt_nf BETWEEN '{data_7d_iso}' AND '{hoje_iso}') AS sem_nfs,
+            ROUND(COALESCE(SUM(CASE WHEN dt_nf BETWEEN '{inicio_mes_ant_iso}' AND '{fim_mes_ant_iso}' THEN inv_qty ELSE 0 END), 0), 1) AS ant_m,
+            ROUND(COALESCE(SUM(CASE WHEN dt_nf BETWEEN '{inicio_mes_ant_iso}' AND '{fim_mes_ant_iso}' THEN inv_val ELSE 0 END), 0), 2) AS ant_val,
+            ROUND(COALESCE(SUM(CASE WHEN dt_nf BETWEEN '{data_90d_iso}' AND '{fim_mes_ant_iso}' THEN inv_qty ELSE 0 END), 0), 1) AS trim_m
+        FROM nfs_validas n
+        LEFT JOIN (SELECT DISTINCT ON (codigo) codigo, uf FROM clientes WHERE codigo IS NOT NULL) c ON c.codigo = n.cliente_codigo
+        GROUP BY COALESCE(n.representante_codigo, ''), COALESCE(NULLIF(TRIM(c.uf), ''), 'OUTROS')
+        """
+        rows = sb.rpc("conexo_executar_leitura", {"query_str": sql_rep}).execute().data or []
+        for r in rows:
+            rc = str(r.get("rep_cod") or "")
+            uf = str(r.get("uf") or "OUTROS")
+            mes_m = float(r.get("mes_m") or 0)
+            mes_val = float(r.get("mes_val") or 0)
+            mes_nfs = int(r.get("mes_nfs") or 0)
+            sem_m = float(r.get("sem_m") or 0)
+            sem_val = float(r.get("sem_val") or 0)
+            sem_nfs = int(r.get("sem_nfs") or 0)
+            ant_m = float(r.get("ant_m") or 0)
+            ant_val = float(r.get("ant_val") or 0)
+            trim_m = float(r.get("trim_m") or 0)
+
+            d_rep = por_rep.setdefault(rc, {
+                "mes_m": 0.0, "mes_val": 0.0, "mes_nfs": 0,
+                "sem_m": 0.0, "sem_val": 0.0, "sem_nfs": 0,
+                "ant_m": 0.0, "ant_val": 0.0, "trim_m": 0.0,
+            })
+            d_rep["mes_m"] += mes_m
+            d_rep["mes_val"] += mes_val
+            d_rep["mes_nfs"] += mes_nfs
+            d_rep["sem_m"] += sem_m
+            d_rep["sem_val"] += sem_val
+            d_rep["sem_nfs"] += sem_nfs
+            d_rep["ant_m"] += ant_m
+            d_rep["ant_val"] += ant_val
+            d_rep["trim_m"] += trim_m
+
+            if mes_m > 0 or mes_val > 0:
+                d_uf = por_uf.setdefault(uf, {"m": 0.0, "val": 0.0, "qtd": 0})
+                d_uf["m"] += mes_m
+                d_uf["val"] += mes_val
+                d_uf["qtd"] += mes_nfs
+    except Exception:
+        pass
+
+    return {
+        "por_rep": por_rep,
+        "por_uf": por_uf,
+        "ultimo_sync_brt": ultimo_sync_brt,
+    }
+
+
 def gerar_relatorio_ciclo(
     rotina_id: str,
     titulo: str,
@@ -74,10 +199,21 @@ def gerar_relatorio_ciclo(
     Executa as análises do fluxo selecionado e retorna (html_content, resumo_texto, metricas).
     """
     sb = supabase_client
-    agora = datetime.now()
+    agora = datetime.now(TZ_BRT)
     mes_str = agora.strftime("%m/%Y")
     dia_str = agora.strftime("%d/%m/%Y")
+    hora_emissao_str = agora.strftime("%H:%M")
     prefixo_mes = agora.strftime("%Y-%m")
+    inicio_mes_iso = agora.replace(day=1).strftime("%Y-%m-%d")
+    inicio_mes_br = agora.replace(day=1).strftime("%d/%m/%Y")
+    hoje_iso = agora.strftime("%Y-%m-%d")
+    data_7d_dt = agora - timedelta(days=7)
+    data_7d_iso = data_7d_dt.strftime("%Y-%m-%d")
+    data_7d_br = data_7d_dt.strftime("%d/%m/%Y")
+    mes_ant_fim_dt = agora.replace(day=1) - timedelta(days=1)
+    fim_mes_ant_iso = mes_ant_fim_dt.strftime("%Y-%m-%d")
+    inicio_mes_ant_iso = mes_ant_fim_dt.replace(day=1).strftime("%Y-%m-%d")
+    data_90d_iso = (agora - timedelta(days=90)).strftime("%Y-%m-%d")
 
     # 1. Identificar Fluxo (A = Matinal Rep | B = Semanal Rep | C = Panorama Supervisor | D = Executivo Diretoria)
     t_low = (titulo or "").lower()
@@ -92,9 +228,10 @@ def gerar_relatorio_ciclo(
     else:
         ciclo_tipo = "A"  # Diário Matinal do Representante
 
-    # 2. Buscar Representantes Ativos
+    # 2. Buscar Representantes Ativos (com supervisor válido)
     try:
-        all_reps = sb.table("representantes").select("*").eq("ativo", True).execute().data or []
+        raw_reps = sb.table("representantes").select("*").eq("ativo", True).execute().data or []
+        all_reps = [r for r in raw_reps if (r.get("supervisor") or "").strip()]
     except Exception:
         all_reps = []
 
@@ -142,21 +279,44 @@ def gerar_relatorio_ciclo(
     except Exception:
         clientes_data = []
 
-    # 5. Filtrar pedidos do mês corrente
+    # 5. Apuração Oficial de Fechamento PEDR037 (NFs emitidas no período) + Pedidos do mês
+    pedr = _consultar_fechamento_pedr037(
+        sb=sb,
+        inicio_mes_iso=inicio_mes_iso,
+        hoje_iso=hoje_iso,
+        data_7d_iso=data_7d_iso,
+        inicio_mes_ant_iso=inicio_mes_ant_iso,
+        fim_mes_ant_iso=fim_mes_ant_iso,
+        data_90d_iso=data_90d_iso,
+    )
+    por_rep_pedr = pedr["por_rep"]
+    por_uf_pedr = pedr["por_uf"]
+    fechamento_dados_str = pedr["ultimo_sync_brt"] or f"{dia_str} às {hora_emissao_str}"
+
     pedidos_mes = [p for p in pedidos_data if str(p.get("data_pedido") or "").startswith(prefixo_mes)]
     pedidos_mes_validos = [p for p in pedidos_mes if p.get("status") != "Canceled"]
 
-    faturados = [p for p in pedidos_mes if p.get("status") in ("Attended", "PartiallyAnswered")]
     bloqueados = [p for p in pedidos_data if p.get("status") == "Blocked"]
     if rep_info and ciclo_tipo in ("A", "B"):
         bloqueados = [b for b in bloqueados if str(b.get("representante_codigo")) == str(rep_info["codigo"])]
 
-    total_fat_val = sum(float(p.get("valor_total") or 0) for p in pedidos_mes_validos)
-    total_fat_qtd = sum(float(p.get("quantidade_total") or 0) for p in pedidos_mes_validos)
+    carteira_mes_val = sum(float(p.get("valor_total") or 0) for p in pedidos_mes_validos)
+    carteira_mes_qtd = sum(float(p.get("quantidade_total") or 0) for p in pedidos_mes_validos)
+
+    # Fechamento Comercial até o momento (Regra Oficial PEDR037 — NFs Issued no mês)
+    if rep_info and ciclo_tipo in ("A", "B"):
+        rc_alvo = str(rep_info["codigo"])
+        dados_rep_pedr = por_rep_pedr.get(rc_alvo, {})
+        total_fat_qtd = float(dados_rep_pedr.get("mes_m") or 0.0)
+        total_fat_val = float(dados_rep_pedr.get("mes_val") or 0.0)
+    else:
+        total_fat_qtd = sum(float(d.get("mes_m") or 0.0) for d in por_rep_pedr.values())
+        total_fat_val = sum(float(d.get("mes_val") or 0.0) for d in por_rep_pedr.values())
+
     total_bloq_val = sum(float(b.get("valor_total") or 0) for b in bloqueados)
     total_bloq_qtd = len(bloqueados)
 
-    # Preço médio praticado
+    # Preço médio praticado (baseado no faturamento real ou histórico da carteira)
     all_fat = [p for p in pedidos_data if p.get("status") in ("Attended", "PartiallyAnswered")]
     hist_val = sum(float(p.get("valor_total") or 0) for p in all_fat)
     hist_qtd = sum(float(p.get("quantidade_total") or 0) for p in all_fat)
@@ -168,7 +328,7 @@ def gerar_relatorio_ciclo(
         expectativa_val = expectativa_m * preco_medio_m
     else:
         soma_exp_reps = sum(float(r.get("meta") or 0) for r in all_reps)
-        expectativa_m = soma_exp_reps if soma_exp_reps > 0 else 650000.0
+        expectativa_m = soma_exp_reps if soma_exp_reps > 0 else 750000.0
         expectativa_val = expectativa_m * preco_medio_m
 
     atingimento_pct = (total_fat_qtd / expectativa_m * 100) if expectativa_m > 0 else 0.0
@@ -178,35 +338,52 @@ def gerar_relatorio_ciclo(
     ritmo_diario_m = falta_vender_m / dias_uteis_restantes
     ritmo_diario_val = falta_vender_val / dias_uteis_restantes
 
-    # Quadro RITMO DE VENDAS (Metragem em destaque maior; R$ em fonte menor)
+    # Quadro FECHAMENTO & RITMO DE VENDAS (Layout compatível com Gmail/Outlook + Carimbo de Data/Hora)
     bloco_ritmo_html = f"""
-          <!-- RITMO DE VENDAS -->
+          <!-- FECHAMENTO & RITMO DE VENDAS -->
           <div style="background: #0f172a; color: #ffffff; padding: 18px 20px; border-radius: 10px; margin: 16px 0;">
-            <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(255,255,255,0.12); padding-bottom: 10px; margin-bottom: 14px;">
-              <span style="font-size: 12px; font-weight: 800; text-transform: uppercase; color: #38bdf8; letter-spacing: 0.6px;">RITMO DE VENDAS ({mes_str})</span>
-              <span style="font-size: 13px; font-weight: 800; color: #34d399;">{atingimento_pct:.1f}% Atingido</span>
-            </div>
-            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 14px;">
-              <div>
-                <span style="font-size: 11px; color: #cbd5e1; display: block; margin-bottom: 2px;">1. Expectativa de Venda</span>
-                <strong style="font-size: 20px; color: #ffffff; display: block; line-height: 1.2;">{format_num(expectativa_m, 0)} m</strong>
-                <span style="font-size: 11px; color: #94a3b8; display: block; margin-top: 2px;">{format_brl(expectativa_val)}</span>
-              </div>
-              <div>
-                <span style="font-size: 11px; color: #cbd5e1; display: block; margin-bottom: 2px;">2. Metragem Vendida</span>
-                <strong style="font-size: 20px; color: #34d399; display: block; line-height: 1.2;">{format_num(total_fat_qtd, 0)} m</strong>
-                <span style="font-size: 11px; color: #94a3b8; display: block; margin-top: 2px;">{format_brl(total_fat_val)}</span>
-              </div>
-              <div>
-                <span style="font-size: 11px; color: #cbd5e1; display: block; margin-bottom: 2px;">3. Metragem Restante</span>
-                <strong style="font-size: 20px; color: #f87171; display: block; line-height: 1.2;">{format_num(falta_vender_m, 0)} m</strong>
-                <span style="font-size: 11px; color: #fca5a5; display: block; margin-top: 2px;">Est.: {format_brl(falta_vender_val)}</span>
-              </div>
-              <div>
-                <span style="font-size: 11px; color: #cbd5e1; display: block; margin-bottom: 2px;">4. Ritmo Necessário/Dia ({dias_uteis_restantes}d úteis)</span>
-                <strong style="font-size: 20px; color: #fbbf24; display: block; line-height: 1.2;">{format_num(ritmo_diario_m, 0)} m/dia</strong>
-                <span style="font-size: 11px; color: #fde68a; display: block; margin-top: 2px;">{format_brl(ritmo_diario_val)}/dia</span>
-              </div>
+            <table width="100%" cellpadding="0" cellspacing="0" border="0" style="border-bottom: 1px solid rgba(255,255,255,0.14); padding-bottom: 10px; margin-bottom: 14px;">
+              <tr>
+                <td align="left" style="font-size: 12px; font-weight: 800; text-transform: uppercase; color: #38bdf8; letter-spacing: 0.5px;">
+                  FECHAMENTO &amp; RITMO DE VENDAS ({mes_str})
+                </td>
+                <td align="right" style="font-size: 13px; font-weight: 800; color: #34d399; white-space: nowrap; padding-left: 12px;">
+                  {atingimento_pct:.1f}% Atingido
+                </td>
+              </tr>
+            </table>
+
+            <table width="100%" cellpadding="0" cellspacing="0" border="0">
+              <tr>
+                <td width="25%" valign="top" style="padding: 4px 8px 8px 0;">
+                  <span style="font-size: 11px; color: #cbd5e1; display: block; margin-bottom: 3px;">1. Expectativa de Venda</span>
+                  <strong style="font-size: 19px; color: #ffffff; display: block; line-height: 1.2;">{format_num(expectativa_m, 0)} m</strong>
+                  <span style="font-size: 11px; color: #94a3b8; display: block; margin-top: 2px;">Est.: {format_brl(expectativa_val)}</span>
+                </td>
+                <td width="25%" valign="top" style="padding: 4px 8px 8px 8px; border-left: 1px solid rgba(255,255,255,0.10);">
+                  <span style="font-size: 11px; color: #cbd5e1; display: block; margin-bottom: 3px;">2. Fechamento até Agora</span>
+                  <strong style="font-size: 19px; color: #34d399; display: block; line-height: 1.2;">{format_num(total_fat_qtd, 0)} m</strong>
+                  <span style="font-size: 11px; color: #94a3b8; display: block; margin-top: 2px;">{format_brl(total_fat_val)}</span>
+                </td>
+                <td width="25%" valign="top" style="padding: 4px 8px 8px 8px; border-left: 1px solid rgba(255,255,255,0.10);">
+                  <span style="font-size: 11px; color: #cbd5e1; display: block; margin-bottom: 3px;">3. Metragem Restante</span>
+                  <strong style="font-size: 19px; color: #f87171; display: block; line-height: 1.2;">{format_num(falta_vender_m, 0)} m</strong>
+                  <span style="font-size: 11px; color: #fca5a5; display: block; margin-top: 2px;">Est.: {format_brl(falta_vender_val)}</span>
+                </td>
+                <td width="25%" valign="top" style="padding: 4px 0 8px 8px; border-left: 1px solid rgba(255,255,255,0.10);">
+                  <span style="font-size: 11px; color: #cbd5e1; display: block; margin-bottom: 3px;">4. Ritmo/Dia ({dias_uteis_restantes}d úteis)</span>
+                  <strong style="font-size: 19px; color: #fbbf24; display: block; line-height: 1.2;">{format_num(ritmo_diario_m, 0)} m/dia</strong>
+                  <span style="font-size: 11px; color: #fde68a; display: block; margin-top: 2px;">{format_brl(ritmo_diario_val)}/dia</span>
+                </td>
+              </tr>
+            </table>
+
+            <div style="margin-top: 12px; padding-top: 10px; border-top: 1px dashed rgba(255,255,255,0.16); font-size: 11.5px; color: #cbd5e1; line-height: 1.5;">
+              📅 <strong>Período Apurado:</strong> {inicio_mes_br} até {dia_str} &nbsp;•&nbsp;
+              🕒 <strong>Fechamento dos Dados TOTVS:</strong> <span style="color: #38bdf8; font-weight: 700;">{fechamento_dados_str} (Brasília)</span><br>
+              <span style="font-size: 11px; color: #94a3b8;">
+                Pedidos novos digitados no mês: <strong>{format_num(carteira_mes_qtd, 0)} m</strong> ({format_brl(carteira_mes_val)}) • Notas fiscais emitidas após o horário acima entram no próximo fechamento.
+              </span>
             </div>
           </div>
     """
@@ -403,13 +580,22 @@ def gerar_relatorio_ciclo(
         badge_cor = "#d97706"
         badge_txt = "🏁 SEXTA-FEIRA • 18H00 • BALANÇO SEMANAL"
 
-        data_7d_iso = (agora - timedelta(days=7)).strftime("%Y-%m-%d")
         peds_semana_rep = [
             p for p in pedidos_data
             if p.get("status") != "Canceled" and str(p.get("data_pedido") or "")[:10] >= data_7d_iso
         ]
-        sem_m = sum(float(p.get("quantidade_total") or 0) for p in peds_semana_rep)
-        sem_val = sum(float(p.get("valor_total") or 0) for p in peds_semana_rep)
+        sem_ped_m = sum(float(p.get("quantidade_total") or 0) for p in peds_semana_rep)
+        sem_ped_val = sum(float(p.get("valor_total") or 0) for p in peds_semana_rep)
+
+        if rep_info:
+            rc_sem = str(rep_info["codigo"])
+            sem_m = float(por_rep_pedr.get(rc_sem, {}).get("sem_m") or 0.0)
+            sem_val = float(por_rep_pedr.get(rc_sem, {}).get("sem_val") or 0.0)
+            sem_nfs = int(por_rep_pedr.get(rc_sem, {}).get("sem_nfs") or 0)
+        else:
+            sem_m = sum(float(d.get("sem_m") or 0.0) for d in por_rep_pedr.values())
+            sem_val = sum(float(d.get("sem_val") or 0.0) for d in por_rep_pedr.values())
+            sem_nfs = sum(int(d.get("sem_nfs") or 0) for d in por_rep_pedr.values())
 
         # Reativações reais do representante no mês (60d+ sem compra -> comprou no mês)
         data_60d_antes_mes_b = (agora.replace(day=1) - timedelta(days=60)).strftime("%Y-%m-%d")
@@ -446,9 +632,10 @@ def gerar_relatorio_ciclo(
           {bloco_ritmo_html}
 
           <div style="background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 8px; padding: 14px 18px; margin: 16px 0;">
-            <strong style="color: #1e40af; font-size: 13px;">📈 PRODUÇÃO DOS ÚLTIMOS 7 DIAS:</strong>
+            <strong style="color: #1e40af; font-size: 13px;">📈 FECHAMENTO DOS ÚLTIMOS 7 DIAS ({data_7d_br} a {dia_str}):</strong>
             <p style="margin: 6px 0 0; color: #1e3a8a; font-size: 13px;">
-              Foram registrados <strong>{len(peds_semana_rep)} pedido(s)</strong> somando <strong>{format_num(sem_m, 0)} metros</strong> ({format_brl(sem_val)}) nos últimos 7 dias.
+              • <strong>Faturado (NFs emitidas):</strong> <strong>{format_num(sem_m, 0)} metros</strong> ({format_brl(sem_val)} em {sem_nfs} NF(s))<br>
+              • <strong>Novos pedidos digitados:</strong> {len(peds_semana_rep)} pedido(s) somando <strong>{format_num(sem_ped_m, 0)} metros</strong> ({format_brl(sem_ped_val)}).
             </p>
           </div>
 
@@ -487,22 +674,21 @@ def gerar_relatorio_ciclo(
         ]
         cods_equipe = {str(r.get("codigo")) for r in reps_equipe}
 
-        # Agregar vendas por representante da equipe (mês corrente e últimos 7 dias reais)
-        data_7d_sup = (agora - timedelta(days=7)).strftime("%Y-%m-%d")
+        # Agregar fechamento oficial (PEDR037) por representante da equipe (mês corrente e últimos 7 dias)
         vendas_por_rep = {}
         eq_vend_7d_m = 0.0
+        for rc_eq in cods_equipe:
+            d_pedr = por_rep_pedr.get(rc_eq, {})
+            m_mes = float(d_pedr.get("mes_m") or 0.0)
+            v_mes = float(d_pedr.get("mes_val") or 0.0)
+            q_nfs = int(d_pedr.get("mes_nfs") or 0)
+            vendas_por_rep[rc_eq] = {"m": m_mes, "val": v_mes, "qtd": q_nfs}
+            eq_vend_7d_m += float(d_pedr.get("sem_m") or 0.0)
+
         clientes_acionados_mes = set()
         for p in pedidos_mes_validos:
             rc = str(p.get("representante_codigo") or "")
             if not cods_equipe or rc in cods_equipe:
-                qtd_p = float(p.get("quantidade_total") or 0)
-                val_p = float(p.get("valor_total") or 0)
-                v = vendas_por_rep.setdefault(rc, {"m": 0.0, "val": 0.0, "qtd": 0})
-                v["m"] += qtd_p
-                v["val"] += val_p
-                v["qtd"] += 1
-                if str(p.get("data_pedido") or "")[:10] >= data_7d_sup:
-                    eq_vend_7d_m += qtd_p
                 cn_p = (p.get("cliente_nome") or "").strip().upper()
                 if cn_p:
                     clientes_acionados_mes.add(cn_p)
@@ -680,28 +866,40 @@ def gerar_relatorio_ciclo(
 
           <!-- Somatório da Equipe -->
           <div style="background: #0f172a; color: #ffffff; padding: 18px 20px; border-radius: 10px; margin: 16px 0;">
-            <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(255,255,255,0.12); padding-bottom: 8px; margin-bottom: 12px;">
-              <span style="font-size: 12px; font-weight: 800; color: #c4b5fd; text-transform: uppercase;">SOMATÓRIO DA EQUIPE ({mes_str})</span>
-              <span style="font-size: 13px; font-weight: 800; color: #34d399;">{eq_pct:.1f}% Atingido</span>
-            </div>
-            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px;">
-              <div>
-                <span style="font-size: 11px; color: #94a3b8; display: block;">Expectativa Total</span>
-                <strong style="font-size: 18px; color: #ffffff;">{format_num(eq_exp_m, 0)} m</strong>
-              </div>
-              <div>
-                <span style="font-size: 11px; color: #94a3b8; display: block;">Vendido pela Equipe</span>
-                <strong style="font-size: 18px; color: #34d399;">{format_num(eq_vend_m, 0)} m</strong>
-                <span style="font-size: 11px; color: #94a3b8; display: block;">{format_brl(eq_vend_val)}</span>
-              </div>
-              <div>
-                <span style="font-size: 11px; color: #94a3b8; display: block;">Faltava na Sem. Passada</span>
-                <strong style="font-size: 18px; color: #cbd5e1;">{format_num(eq_faltava_antes_m, 0)} m</strong>
-              </div>
-              <div>
-                <span style="font-size: 11px; color: #94a3b8; display: block;">Falta Agora (Pós-Semana)</span>
-                <strong style="font-size: 18px; color: #f87171;">{format_num(eq_rest_m, 0)} m</strong>
-              </div>
+            <table width="100%" cellpadding="0" cellspacing="0" border="0" style="border-bottom: 1px solid rgba(255,255,255,0.14); padding-bottom: 8px; margin-bottom: 12px;">
+              <tr>
+                <td align="left" style="font-size: 12px; font-weight: 800; color: #c4b5fd; text-transform: uppercase;">
+                  FECHAMENTO DA EQUIPE ({mes_str})
+                </td>
+                <td align="right" style="font-size: 13px; font-weight: 800; color: #34d399; white-space: nowrap; padding-left: 12px;">
+                  {eq_pct:.1f}% Atingido
+                </td>
+              </tr>
+            </table>
+            <table width="100%" cellpadding="0" cellspacing="0" border="0">
+              <tr>
+                <td width="25%" valign="top" style="padding: 4px 8px 6px 0;">
+                  <span style="font-size: 11px; color: #94a3b8; display: block;">Expectativa Total</span>
+                  <strong style="font-size: 18px; color: #ffffff;">{format_num(eq_exp_m, 0)} m</strong>
+                </td>
+                <td width="25%" valign="top" style="padding: 4px 8px 6px 8px; border-left: 1px solid rgba(255,255,255,0.10);">
+                  <span style="font-size: 11px; color: #94a3b8; display: block;">Fechamento Faturado</span>
+                  <strong style="font-size: 18px; color: #34d399;">{format_num(eq_vend_m, 0)} m</strong>
+                  <span style="font-size: 11px; color: #94a3b8; display: block;">{format_brl(eq_vend_val)}</span>
+                </td>
+                <td width="25%" valign="top" style="padding: 4px 8px 6px 8px; border-left: 1px solid rgba(255,255,255,0.10);">
+                  <span style="font-size: 11px; color: #94a3b8; display: block;">Faltava na Sem. Passada</span>
+                  <strong style="font-size: 18px; color: #cbd5e1;">{format_num(eq_faltava_antes_m, 0)} m</strong>
+                </td>
+                <td width="25%" valign="top" style="padding: 4px 0 6px 8px; border-left: 1px solid rgba(255,255,255,0.10);">
+                  <span style="font-size: 11px; color: #94a3b8; display: block;">Falta Agora (Pós-Semana)</span>
+                  <strong style="font-size: 18px; color: #f87171;">{format_num(eq_rest_m, 0)} m</strong>
+                </td>
+              </tr>
+            </table>
+            <div style="margin-top: 10px; padding-top: 8px; border-top: 1px dashed rgba(255,255,255,0.16); font-size: 11px; color: #cbd5e1;">
+              📅 <strong>Período:</strong> {inicio_mes_br} até {dia_str} &nbsp;•&nbsp;
+              🕒 <strong>Fechamento TOTVS:</strong> <span style="color: #38bdf8; font-weight: 700;">{fechamento_dados_str} (Brasília)</span>
             </div>
           </div>
 
@@ -783,14 +981,14 @@ def gerar_relatorio_ciclo(
         rep_filtro_nome = "Diretor Comercial Gilberto (gilberto.dtx@uol.com.br)"
         rep_supervisor = "Diretoria Executiva"
 
-        # Consolidado por representante ordenado por quem mais vendeu (metros)
+        # Consolidado por representante ordenado por quem mais faturou (Regra Oficial PEDR037)
         vendas_rep = {}
-        for p in pedidos_mes_validos:
-            rc = str(p.get("representante_codigo") or "")
-            v = vendas_rep.setdefault(rc, {"m": 0.0, "val": 0.0, "qtd": 0})
-            v["m"] += float(p.get("quantidade_total") or 0)
-            v["val"] += float(p.get("valor_total") or 0)
-            v["qtd"] += 1
+        for rc_d, d_pedr in por_rep_pedr.items():
+            vendas_rep[rc_d] = {
+                "m": float(d_pedr.get("mes_m") or 0.0),
+                "val": float(d_pedr.get("mes_val") or 0.0),
+                "qtd": int(d_pedr.get("mes_nfs") or 0),
+            }
 
         lista_ranking = []
         for r in all_reps:
@@ -938,12 +1136,9 @@ def gerar_relatorio_ciclo(
                 })
         clientes_reativados.sort(key=lambda x: x["m"], reverse=True)
 
-        # ── Comparativo Mês Anterior (MoM) & Cancelamentos do Mês ──
-        mes_ant_dt = agora.replace(day=1) - timedelta(days=1)
-        prefixo_mes_ant = mes_ant_dt.strftime("%Y-%m")
-        ped_mes_ant = [p for p in pedidos_data if str(p.get("data_pedido") or "").startswith(prefixo_mes_ant) and p.get("status") != "Canceled"]
-        mes_ant_m = sum(float(p.get("quantidade_total") or 0) for p in ped_mes_ant)
-        mes_ant_val = sum(float(p.get("valor_total") or 0) for p in ped_mes_ant)
+        # ── Comparativo Mês Anterior (MoM - Regra Oficial PEDR037) & Cancelamentos do Mês ──
+        mes_ant_m = sum(float(d.get("ant_m") or 0.0) for d in por_rep_pedr.values())
+        mes_ant_val = sum(float(d.get("ant_val") or 0.0) for d in por_rep_pedr.values())
         var_mom_pct = ((total_fat_qtd - mes_ant_m) / mes_ant_m * 100) if mes_ant_m > 0 else 0.0
 
         cancelados_mes = [p for p in pedidos_mes if p.get("status") == "Canceled"]
@@ -1016,21 +1211,8 @@ def gerar_relatorio_ciclo(
         top10_cli_m = sum(sorted(cli_mes_m.values(), reverse=True)[:10])
         top10_cli_pct = (top10_cli_m / total_fat_qtd * 100) if total_fat_qtd > 0 else 0.0
 
-        # ── 3. Vendas por Região / Estado (UF) no Mês ──
-        uf_por_cli = {}
-        for c in clientes_data:
-            if c.get("uf"):
-                if c.get("codigo"):
-                    uf_por_cli[str(c.get("codigo"))] = c.get("uf").strip().upper()
-                if c.get("razao_social"):
-                    uf_por_cli[c.get("razao_social").strip().upper()] = c.get("uf").strip().upper()
-        vendas_uf = {}
-        for p in pedidos_mes_validos:
-            uf = uf_por_cli.get(str(p.get("cliente_codigo") or "")) or uf_por_cli.get((p.get("cliente_nome") or "").strip().upper()) or "OUTROS"
-            u = vendas_uf.setdefault(uf, {"m": 0.0, "val": 0.0, "qtd": 0})
-            u["m"] += float(p.get("quantidade_total") or 0)
-            u["val"] += float(p.get("valor_total") or 0)
-            u["qtd"] += 1
+        # ── 3. Vendas por Região / Estado (UF) no Mês (Regra Oficial PEDR037) ──
+        vendas_uf = por_uf_pedr
         linhas_uf = "".join([
             f"<tr style='border-bottom: 1px solid #e2e8f0; font-size: 12px;'>"
             f"<td style='padding: 6px 10px; font-weight: 700; color: #0f172a;'>{uf}</td>"
@@ -1041,15 +1223,8 @@ def gerar_relatorio_ciclo(
             for uf, d in sorted(vendas_uf.items(), key=lambda kv: kv[1]["m"], reverse=True)[:8]
         ]) or "<tr><td colspan='4' style='padding:10px;text-align:center;color:#64748b;'>Sem dados de UF no mês.</td></tr>"
 
-        # ── 4. Representantes com Queda Brusca vs Média do Trimestre Anterior ──
-        vendas_trim_rep = {}
-        for p in pedidos_data:
-            if p.get("status") == "Canceled":
-                continue
-            dt = str(p.get("data_pedido") or "")[:10]
-            if data_90d_dir <= dt and not dt.startswith(prefixo_mes):
-                rc = str(p.get("representante_codigo") or "")
-                vendas_trim_rep[rc] = vendas_trim_rep.get(rc, 0.0) + float(p.get("quantidade_total") or 0)
+        # ── 4. Representantes com Queda Brusca vs Média do Trimestre Anterior (Regra PEDR037) ──
+        vendas_trim_rep = {rc_t: float(d.get("trim_m") or 0.0) for rc_t, d in por_rep_pedr.items()}
 
         quedas_rep = []
         for item in lista_ranking:
@@ -1309,15 +1484,23 @@ def gerar_relatorio_ciclo(
         <p style="margin: 5px 0 0; font-size: 13px; color: #94a3b8;">Inteligência Comercial Designtex</p>
       </div>
 
-      <!-- Tag de Identificação -->
-      <div style="background: #f1f5f9; border-bottom: 1px solid #e2e8f0; padding: 12px 28px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
-        <div>
-          <span style="font-size: 11px; color: #64748b; font-weight: 600; text-transform: uppercase;">Destinatário / Escopo:</span>
-          <strong style="display: block; font-size: 13px; color: #0f172a;">{rep_filtro_nome}</strong>
-        </div>
-        <div style="text-align: right;">
-          <span style="font-size: 11px; color: #64748b; font-weight: 600; text-transform: uppercase;">Supervisor:</span>
-          <span style="display: block; font-size: 13px; color: #0284c7; font-weight: 700;">{rep_supervisor}</span>
+      <!-- Tag de Identificação + Data e Horário de Fechamento dos Dados -->
+      <div style="background: #f1f5f9; border-bottom: 1px solid #e2e8f0; padding: 12px 28px;">
+        <table width="100%" cellpadding="0" cellspacing="0" border="0">
+          <tr>
+            <td align="left" valign="top">
+              <span style="font-size: 11px; color: #64748b; font-weight: 600; text-transform: uppercase;">Destinatário / Escopo:</span>
+              <strong style="display: block; font-size: 13px; color: #0f172a;">{rep_filtro_nome}</strong>
+            </td>
+            <td align="right" valign="top">
+              <span style="font-size: 11px; color: #64748b; font-weight: 600; text-transform: uppercase;">Supervisor:</span>
+              <span style="display: block; font-size: 13px; color: #0284c7; font-weight: 700;">{rep_supervisor}</span>
+            </td>
+          </tr>
+        </table>
+        <div style="margin-top: 8px; padding-top: 8px; border-top: 1px solid #e2e8f0; font-size: 11.5px; color: #334155;">
+          📅 <strong>Período Apurado:</strong> {inicio_mes_br} a {dia_str} &nbsp;|&nbsp;
+          🕒 <strong>Fechamento TOTVS:</strong> <strong style="color: #0369a1;">{fechamento_dados_str} (Horário de Brasília)</strong>
         </div>
       </div>
 
@@ -1334,9 +1517,13 @@ def gerar_relatorio_ciclo(
       </div>
 
       <!-- Rodapé -->
-      <div style="background: #f8fafc; border-top: 1px solid #e2e8f0; padding: 16px 28px; font-size: 11px; color: #64748b; display: flex; justify-content: space-between; align-items: center;">
-        <span>Processado e auditado automaticamente pela <strong>Inteligência Comercial Designtex</strong></span>
-        <span>{dia_str} {agora.strftime('%H:%M')}</span>
+      <div style="background: #f8fafc; border-top: 1px solid #e2e8f0; padding: 14px 28px; font-size: 11px; color: #64748b;">
+        <table width="100%" cellpadding="0" cellspacing="0" border="0">
+          <tr>
+            <td align="left">Processado automaticamente pela <strong>Inteligência Comercial Designtex</strong></td>
+            <td align="right" style="white-space: nowrap;">Emitido em {dia_str} às {hora_emissao_str} (Brasília)</td>
+          </tr>
+        </table>
       </div>
     </div>
     """

@@ -322,33 +322,64 @@ export async function alterarMinhaSenha(novaSenha, token) {
 }
 
 // ── Mensagens Automáticas, Rotinas e Avisos para Equipe ──
+async function fetchJsonComRetry(url, options, erroPadrao, maxTentativas = 3) {
+  let ultimaExcecao = null;
+  for (let i = 0; i < maxTentativas; i++) {
+    try {
+      const r = await fetch(url, options);
+      if (r.status === 502 || r.status === 503 || r.status === 504) {
+        throw new Error("Servidor acordando, tentando novamente...");
+      }
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        throw new Error(data.detail || erroPadrao);
+      }
+      return data;
+    } catch (err) {
+      ultimaExcecao = err;
+      const transiente =
+        err.name === "TypeError" ||
+        (err.message || "").includes("fetch") ||
+        (err.message || "").includes("acordando");
+      if (!transiente || i === maxTentativas - 1) {
+        throw err;
+      }
+      await new Promise((res) => setTimeout(res, 1500 * (i + 1)));
+    }
+  }
+  throw ultimaExcecao || new Error(erroPadrao);
+}
+
 export async function getRotinasAutomaticas(token) {
-  const r = await fetch(`${BASE}/conexo/rotinas-automaticas`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (!r.ok) throw new Error((await r.json()).detail || "Erro ao carregar rotinas automáticas");
-  return r.json();
+  return fetchJsonComRetry(
+    `${BASE}/conexo/rotinas-automaticas`,
+    { headers: { Authorization: `Bearer ${token}` } },
+    "Erro ao carregar rotinas automáticas"
+  );
 }
 
 export async function salvarRotinasAutomaticas(rotinas, token) {
-  const r = await fetch(`${BASE}/conexo/rotinas-automaticas`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
+  return fetchJsonComRetry(
+    `${BASE}/conexo/rotinas-automaticas`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ rotinas }),
     },
-    body: JSON.stringify({ rotinas }),
-  });
-  if (!r.ok) throw new Error((await r.json()).detail || "Erro ao salvar rotinas automáticas");
-  return r.json();
+    "Erro ao salvar rotinas automáticas",
+    2
+  );
 }
 
 export async function getEquipeDestinatarios(token) {
-  const r = await fetch(`${BASE}/conexo/equipe-destinatarios`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (!r.ok) throw new Error((await r.json()).detail || "Erro ao carregar lista de destinatários");
-  return r.json();
+  return fetchJsonComRetry(
+    `${BASE}/conexo/equipe-destinatarios`,
+    { headers: { Authorization: `Bearer ${token}` } },
+    "Erro ao carregar lista de destinatários"
+  );
 }
 
 export async function salvarEmailsInternos(emails, token) {

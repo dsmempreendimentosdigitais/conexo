@@ -477,11 +477,18 @@ export default function RotinasModal({ token, onClose }) {
             className={`client-tab-btn ${tab === "equipe" ? "active" : ""}`}
             onClick={() => { setTab("equipe"); setErro(""); setSucesso(""); }}
           >
-            👥 Equipe & E-mails ({stats.total_reps_ativos || 66} reps)
+            👥 Equipe & E-mails ({stats.total_reps_ativos || representantes.length || 0} reps)
           </button>
         </div>
 
-        {erro && <div className="admin-banner-erro" style={{ margin: "14px 24px 0" }}>⚠️ {erro}</div>}
+        {erro && (
+          <div className="admin-banner-erro" style={{ margin: "14px 24px 0", display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px" }}>
+            <span>⚠️ {erro}</span>
+            <button type="button" onClick={carregarDados} className="btn-acao-rotina edit" style={{ whiteSpace: "nowrap" }}>
+              🔄 Tentar Novamente
+            </button>
+          </div>
+        )}
         {sucesso && <div className="admin-banner-sucesso" style={{ margin: "14px 24px 0" }}>{sucesso}</div>}
 
         <div className="admin-modal-body" style={{ maxHeight: "72vh", overflowY: "auto", padding: "20px 24px" }}>
@@ -509,7 +516,7 @@ export default function RotinasModal({ token, onClose }) {
                     <div className="rotinas-stat-box">
                       <span className="stat-label">Alcance da Equipe</span>
                       <span className="stat-val">
-                        {stats.reps_com_email || 65} representantes + {emailsInternos.length} internos
+                        {stats.reps_com_email ?? 0} representantes + {emailsInternos.length} internos
                       </span>
                     </div>
                     <button
